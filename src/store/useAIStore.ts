@@ -44,10 +44,13 @@ interface AIConfigState {
   enableTmdb: boolean;
   enableBangumi: boolean;
   enableNetworking: boolean;
+  /** Thinking effort for character chat: streamed replies, their non-stream fallback and conversation summaries. */
   reasoningEffort: ReasoningLevel;
   /** Thinking effort for the search/trending flow (default off). */
   searchReasoning: ReasoningLevel;
-  /** Thinking effort for character distillation (default on = auto). */
+  /** Thinking effort for media update checks (default auto). */
+  updateReasoning: ReasoningLevel;
+  /** Thinking effort for character distillation (default auto). */
   distillReasoning: ReasoningLevel;
   enableTrending: boolean;
   trendingMode: TrendingMode;
@@ -155,6 +158,7 @@ export const useAIStore = create<AIConfigState>()(
       enableNetworking: true,
       reasoningEffort: 'auto',
       searchReasoning: 'off',
+      updateReasoning: 'auto',
       distillReasoning: 'auto',
       // Off by default: new users have no AI key yet, so the trending feed
       // would only render placeholder posters. They can enable it in the
@@ -396,7 +400,12 @@ export const useAIStore = create<AIConfigState>()(
                     (engine === 'deepseek' && String(aiConfig.provider || '') === 'deepseek' && !!aiConfig.apiKey) ||
                     (engine === 'yandex' && !!aiConfig.yandexSearchApiKey && !!aiConfig.yandexSearchLogin);
                 if (engine && engine !== 'duckduckgo' && !engineConfigured) {
-                    aiConfig.searchProvider = 'duckduckgo';
+                  aiConfig.searchProvider = 'duckduckgo';
+                }
+                // A config saved before v13 has no updateReasoning; update
+                // checks followed the chat setting then, so keep following it.
+                if (typeof aiConfig.updateReasoning !== 'string' && typeof aiConfig.reasoningEffort === 'string') {
+                  aiConfig.updateReasoning = aiConfig.reasoningEffort;
                 }
                 const hasLocal = (() => {
                   try {
@@ -418,7 +427,7 @@ export const useAIStore = create<AIConfigState>()(
     }),
     {
       name: 'ai-config-storage',
-      version: 12,
+      version: 13,
       storage: createJSONStorage(() => {
         try {
           if (typeof window !== 'undefined' && window.localStorage) {
@@ -573,6 +582,12 @@ export const useAIStore = create<AIConfigState>()(
             if (typeof persistedState.trendingPrompt === 'string' && LEGACY_DEFAULT_PROMPTS.has(persistedState.trendingPrompt.trim())) {
               persistedState.trendingPrompt = '';
             }
+            // v13: update checks get their own thinking effort. They used to
+            // follow the chat setting, so existing states keep that value and
+            // their update checks behave exactly as before.
+            if (typeof persistedState.updateReasoning !== 'string') {
+              persistedState.updateReasoning = typeof persistedState.reasoningEffort === 'string' ? persistedState.reasoningEffort : 'auto';
+            }
           }
         } catch {}
         return persistedState;
@@ -602,6 +617,7 @@ export const useAIStore = create<AIConfigState>()(
         enableNetworking: state.enableNetworking,
         reasoningEffort: state.reasoningEffort,
         searchReasoning: state.searchReasoning,
+        updateReasoning: state.updateReasoning,
         distillReasoning: state.distillReasoning,
         enableTrending: state.enableTrending,
         trendingMode: state.trendingMode,
@@ -652,6 +668,7 @@ useAIStore.subscribe((state) => {
              enableNetworking: state.enableNetworking,
              reasoningEffort: state.reasoningEffort,
              searchReasoning: state.searchReasoning,
+             updateReasoning: state.updateReasoning,
              distillReasoning: state.distillReasoning,
              enableTrending: state.enableTrending,
              trendingMode: state.trendingMode,

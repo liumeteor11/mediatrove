@@ -464,11 +464,13 @@ const translateTitleToEnglish = async (title: string): Promise<string | undefine
         titleTranslationCache.set(t, alias);
         return alias;
     }
+    // Mechanical and budget-limited: thinking would only eat the 200-token
+    // cap, so the call never asks for it.
     try {
         const text = await callAI([
             { role: 'system', content: 'You translate media titles. Reply with the official English title only - no quotes, no explanation, no extra words.' },
             { role: 'user', content: `Give the official English title of this media work: ${t}` }
-        ], 0, { disableSearch: true, maxTokens: 200 });
+        ], 0, { disableSearch: true, maxTokens: 200, reasoningEffort: 'off' });
         const en = String(text || '')
             .split('\n')[0].trim()
             .replace(/^["'「『]+|["'」』]+$/g, '')
@@ -2047,7 +2049,7 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                                     provider: effProvider,
                                     model,
                                     baseURL: finalBaseURL,
-                                    request: { messages: currentMessages, tools: effTools },
+                                    request: { messages: currentMessages, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort },
                                     response: { error: String(apiError?.message || apiError), status: typeof status === 'number' ? status : undefined },
                                     durationMs: Math.round(performance.now() - startTs)
                                 });
@@ -2088,7 +2090,7 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                             provider: effProvider,
                             model,
                             baseURL: finalBaseURL,
-                            request: { messages: currentMessages, temperature, tools: effTools },
+                            request: { messages: currentMessages, temperature, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort },
                             response: completion,
                             durationMs: Math.round(performance.now() - startTs)
                         });
@@ -2352,6 +2354,11 @@ export const callAIStream = async (
 
     // Same temperature policy as the non-streaming path (catalog + learned).
     let effTemperature = resolveTemperature(effProvider, model, temperature);
+    // ...and the same thinking policy: the chat reasoning setting, mapped by
+    // the catalog onto this provider's parameter. Without it the streamed reply
+    // — the normal chat path — silently ran on the provider default whatever
+    // the settings said.
+    const reasoningExtras = buildRequestExtras({ provider: effProvider, model, reasoningEffort: state.reasoningEffort });
 
     let lastError: any = null;
     let temperatureAdjusted = false;
@@ -2378,7 +2385,7 @@ export const callAIStream = async (
                 provider: effProvider,
                 model,
                 baseURL: finalBaseURL,
-                request: { messages, temperature: effTemperature, stream: true },
+                request: { messages, temperature: effTemperature, stream: true, reasoning: state.reasoningEffort },
                 response: { content: text },
                 durationMs: Math.round(performance.now() - streamStartTs),
             });
@@ -2422,7 +2429,7 @@ export const callAIStream = async (
                     await invoke('ai_chat_stream', {
                         messages,
                         temperature: effTemperature,
-                        extra_body: maxTokens ? { max_tokens: maxTokens } : {},
+                        extra_body: maxTokens ? { max_tokens: maxTokens, ...reasoningExtras } : reasoningExtras,
                         config: rustConfig,
                         on_event: channel
                     });
@@ -2440,7 +2447,8 @@ export const callAIStream = async (
                         messages,
                         temperature: effTemperature,
                         max_tokens: maxTokens,
-                        stream: true
+                        stream: true,
+                        ...reasoningExtras
                     } as any);
                     for await (const chunk of stream as any) {
                         const delta = chunk?.choices?.[0]?.delta?.content || '';
@@ -2485,7 +2493,7 @@ export const callAIStream = async (
                         provider: effProvider,
                         model,
                         baseURL: finalBaseURL,
-                        request: { messages, temperature: effTemperature, stream: true },
+                        request: { messages, temperature: effTemperature, stream: true, reasoning: state.reasoningEffort },
                         response: { error: msg.slice(0, 400) },
                         durationMs: 0,
                     });
@@ -2931,11 +2939,13 @@ export const searchMedia = async (
         ? `用户在媒体搜索中输入："${q}"。它可能不是作品的标准标题（可能是缩写、绰号、大致描述或演员/角色名）。推断用户最想找的作品，返回 1-3 个候选的标准名称（最广为人知的原名，中文作品用中文名），按可能性从高到低排列。今天是 ${todayAnchor}，"今年/去年/10年前"等相对时间以该日期为准。只返回 JSON 字符串数组，如 ["Agents of S.H.I.E.L.D."]；无法推断则返回 []。不要解释。`
         : `The user searched for: "${q}" in a media tracker. It may not be a work's canonical title (an abbreviation, a nickname, a loose description, or an actor/character name). Infer the work the user most likely wants and return 1-3 canonical title candidates (best-known original titles), most likely first. Today is ${todayAnchor}; resolve relative time like "10 years ago" against this date. Return ONLY a JSON array of strings, e.g. ["Agents of S.H.I.E.L.D."]; return [] if you cannot infer. No explanations.`;
       try {
+        // Never thinks on purpose: REWRITE_TIMEOUT_MS and the 200-token cap
+        // leave no room for it, and a timed-out rewrite is a lost rewrite.
         const raw = await withTimeout(
           callAI([
             { role: "system", content: "You are a precise assistant. Respond ONLY with a JSON array of strings, no markdown." },
             { role: "user", content: rewritePrompt }
-          ], 0, { disableSearch: true, maxTokens: 200 }),
+          ], 0, { disableSearch: true, maxTokens: 200, reasoningEffort: 'off' }),
           REWRITE_TIMEOUT_MS,
           ""
         );
@@ -4042,7 +4052,7 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
       ];
 
       try {
-          const text = await callAI(messages, 0.1);
+          const text = await callAI(messages, 0.1, { reasoningEffort: useAIStore.getState().updateReasoning });
           if (text) {
               let jsonStr = "";
               const jsonArrayMatch = text.match(/\[\s*\{[\s\S]*\}\s*\]/);
@@ -5803,7 +5813,7 @@ export const getAIDate = async (): Promise<string> => {
 
     try {
         console.log("[getAIDate] Calling AI...");
-        const text = await callAI(messages, 0.7);
+        const text = await callAI(messages, 0.7, { reasoningEffort: 'off' });
         if (text) {
             const cleanText = text.replace(/"/g, '').trim();
             console.log("[getAIDate] Success:", cleanText);

@@ -831,6 +831,62 @@ fn test_ai_config_serde_defaults_for_legacy_fields() {
     assert_eq!(cfg.google_search_api_key, "");
     assert_eq!(cfg.google_search_cx, "");
     assert_eq!(cfg.reasoning_effort, "auto", "reasoningEffort keeps its default too");
+    // A config saved before the per-flow efforts existed gets their defaults,
+    // which match the frontend's: search off, the rest auto.
+    assert_eq!(cfg.search_reasoning, "off");
+    assert_eq!(cfg.update_reasoning, "auto");
+    assert_eq!(cfg.distill_reasoning, "auto");
+}
+
+#[test]
+fn test_ai_config_keeps_scoped_reasoning_efforts() {
+    let json = serde_json::json!({
+        "provider": "deepseek",
+        "apiKey": "encrypted-blob",
+        "model": "deepseek-flash",
+        "baseUrl": "https://api.deepseek.com",
+        "maxTokens": 2000,
+        "systemPrompt": "p",
+        "enableSearch": true,
+        "searchProvider": "duckduckgo",
+        "serperApiKey": "",
+        "yandexSearchApiKey": "",
+        "yandexSearchLogin": "",
+        "omdbApiKey": "",
+        "tmdbApiKey": "",
+        "bangumiToken": "",
+        "enableTmdb": true,
+        "enableBangumi": true,
+        "enableNetworking": true,
+        "reasoningEffort": "high",
+        "searchReasoning": "low",
+        "updateReasoning": "max",
+        "distillReasoning": "off",
+        "enableTrending": true,
+        "trendingPrompt": "t",
+        "useSystemProxy": false,
+        "proxyProtocol": "http",
+        "proxyHost": "",
+        "proxyPort": "",
+        "proxyUsername": "",
+        "proxyPassword": "",
+        "authoritativeDomains": {
+            "movie_tv": [],
+            "book": [],
+            "comic": [],
+            "music": [],
+            "poster": []
+        }
+    });
+    let cfg: crate::models::AIConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(cfg.search_reasoning, "low");
+    assert_eq!(cfg.update_reasoning, "max");
+    assert_eq!(cfg.distill_reasoning, "off");
+    // ...and they are still there in the config the frontend reads back.
+    let saved = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(saved["searchReasoning"], "low");
+    assert_eq!(saved["updateReasoning"], "max");
+    assert_eq!(saved["distillReasoning"], "off");
 }
 
 #[test]

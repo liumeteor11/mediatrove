@@ -8,7 +8,12 @@ import type { AIProvider } from '../store/useAIStore';
  *  - nativeSearch: the provider API can perform web search natively (no external
  *    search API required). When enabled in settings, native search takes priority
  *    over the app's external search (Google/Serper/Yandex/DuckDuckGo).
- *  - reasoningLevels: which reasoning-effort options the model accepts.
+ *  - reasoningLevels: which reasoning-effort options the model accepts. Every
+ *    listed level must change the request on its own: an option that sends the
+ *    same body as another is a no-op choice, so it is left out (OpenAI "off";
+ *    Google/Mistral/custom, whose thinking this app cannot steer yet, offer none).
+ *  - autoDefault: the level the provider documents as its default when no
+ *    reasoning parameter is sent ("auto"); shown next to "auto" in settings.
  *  - maxTokensParam: correct request field name for the output token cap.
  *  - fixedTemperature: the model accepts exactly this temperature value; other
  *    values are rejected by the provider, so callers must substitute it.
@@ -32,6 +37,7 @@ export interface CatalogModel {
   deprecated?: boolean;
   nativeSearch?: boolean;
   reasoningLevels?: ReasoningLevel[];
+  autoDefault?: ReasoningLevel;
   maxTokensParam?: 'max_tokens' | 'max_completion_tokens';
   /** Only this temperature value is accepted by the provider (e.g. thinking-only models). */
   fixedTemperature?: number;
@@ -40,22 +46,29 @@ export interface CatalogModel {
 export interface ProviderDefaults {
   nativeSearch: boolean;
   reasoningLevels: ReasoningLevel[];
+  autoDefault?: ReasoningLevel;
   maxTokensParam: 'max_tokens' | 'max_completion_tokens';
 }
 
 export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
   moonshot: { nativeSearch: false, reasoningLevels: ['off', 'auto', 'high'], maxTokensParam: 'max_tokens' },
-  openai: { nativeSearch: true, reasoningLevels: ['off', 'auto', 'low', 'medium', 'high'], maxTokensParam: 'max_completion_tokens' },
-  deepseek: { nativeSearch: false, reasoningLevels: ['off', 'auto', 'high', 'max'], maxTokensParam: 'max_tokens' },
+  // "off" is left out: the app has no verified way to disable thinking here,
+  // and it used to send the same (empty) body as "auto".
+  openai: { nativeSearch: true, reasoningLevels: ['auto', 'low', 'medium', 'high'], maxTokensParam: 'max_completion_tokens' },
+  // "auto" sends nothing, which DeepSeek documents as its default "high".
+  deepseek: { nativeSearch: false, reasoningLevels: ['off', 'auto', 'low', 'high', 'max'], autoDefault: 'high', maxTokensParam: 'max_tokens' },
   qwen: { nativeSearch: false, reasoningLevels: ['off', 'auto', 'high'], maxTokensParam: 'max_tokens' },
-  google: { nativeSearch: false, reasoningLevels: ['off', 'auto'], maxTokensParam: 'max_tokens' },
-  mistral: { nativeSearch: false, reasoningLevels: ['off', 'auto'], maxTokensParam: 'max_tokens' },
+  // No parameter this app sends changes how these models think, so no levels
+  // are offered — the settings page says "not adjustable" instead of showing
+  // a dropdown whose options all send the same request.
+  google: { nativeSearch: false, reasoningLevels: [], maxTokensParam: 'max_tokens' },
+  mistral: { nativeSearch: false, reasoningLevels: [], maxTokensParam: 'max_tokens' },
   // MiMo V2.6 runs web search server-side via a native "web_search" tool
   // (docs 2026-10): results come back as url_citation annotations with no
   // client tool round-trip. Requires the Web Search plugin in the MiMo console.
   mimo: { nativeSearch: true, reasoningLevels: ['off', 'low', 'medium', 'high', 'auto'], maxTokensParam: 'max_tokens' },
   zhipu: { nativeSearch: true, reasoningLevels: ['off', 'auto', 'high', 'max'], maxTokensParam: 'max_tokens' },
-  custom: { nativeSearch: false, reasoningLevels: ['off', 'auto'], maxTokensParam: 'max_tokens' },
+  custom: { nativeSearch: false, reasoningLevels: [], maxTokensParam: 'max_tokens' },
 };
 
 export const MODEL_CATALOG: Record<AIProvider, CatalogModel[]> = {
@@ -80,12 +93,13 @@ export const MODEL_CATALOG: Record<AIProvider, CatalogModel[]> = {
     { name: 'gpt-5.5-pro', version: 'GPT-5.5 Pro', releaseDate: '2026-07' }
   ],
   deepseek: [
-    // DeepSeek V4 thinking is on by default; reasoning_effort accepts 'none'
-    // (verified against the live API — fully disables thinking), 'high', 'max'.
+    // DeepSeek V4 thinking is on by default; reasoning_effort is documented as
+    // none/low/high/max ('none' verified against the live API — fully disables
+    // thinking). "auto" sends nothing and currently behaves as "high".
     // The published chat models are deepseek-flash and deepseek-v4-pro; the
     // older v4.1-flash / v4-flash / v3-2 ids were retired by the provider.
-    { name: 'deepseek-flash', version: 'DeepSeek Flash', releaseDate: '2026-09', reasoningLevels: ['off', 'auto', 'high', 'max'] },
-    { name: 'deepseek-v4-pro', version: 'DeepSeek V4 Pro', releaseDate: '2026-04', reasoningLevels: ['off', 'auto', 'high', 'max'] }
+    { name: 'deepseek-flash', version: 'DeepSeek Flash', releaseDate: '2026-09', reasoningLevels: ['off', 'auto', 'low', 'high', 'max'] },
+    { name: 'deepseek-v4-pro', version: 'DeepSeek V4 Pro', releaseDate: '2026-04', reasoningLevels: ['off', 'auto', 'low', 'high', 'max'] }
   ],
   qwen: [
     // Chat Completions native search (enable_search) is documented for qwen3.7-plus/flash only.
@@ -138,6 +152,7 @@ export const MODEL_CATALOG: Record<AIProvider, CatalogModel[]> = {
 export interface ModelCapabilities {
   nativeSearch: boolean;
   reasoningLevels: ReasoningLevel[];
+  autoDefault?: ReasoningLevel;
   maxTokensParam: 'max_tokens' | 'max_completion_tokens';
   fixedTemperature?: number;
 }
@@ -148,6 +163,7 @@ export function getModelCapabilities(provider: AIProvider, model?: string | null
   return {
     nativeSearch: m?.nativeSearch ?? def.nativeSearch,
     reasoningLevels: m?.reasoningLevels ?? def.reasoningLevels,
+    autoDefault: m?.autoDefault ?? def.autoDefault,
     maxTokensParam: m?.maxTokensParam ?? def.maxTokensParam,
     fixedTemperature: m?.fixedTemperature,
   };
@@ -216,14 +232,16 @@ export function buildRequestExtras(opts: {
         // disables V4 thinking.
         out.reasoning_effort = 'none';
       }
-      // OpenAI/Gemini/Mistral: "off" means leave the provider default.
+      // The other providers leave "off" out of reasoningLevels, so the
+      // request falls back to "auto" before it ever gets here.
     } else {
       switch (provider) {
         case 'openai':
           out.reasoning = { effort: level };
           break;
         case 'deepseek':
-          out.reasoning_effort = level === 'max' ? 'max' : 'high';
+          // low/high/max map one-to-one onto the documented enum.
+          out.reasoning_effort = level;
           break;
         case 'mimo':
           // mimo exposes reasoning_effort = none/low/medium/high (no 'max').

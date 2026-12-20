@@ -345,6 +345,15 @@ pub struct AIConfig {
     pub enable_networking: bool,
     #[serde(rename = "reasoningEffort", default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    // Per-flow thinking efforts. The frontend has sent all three since the
+    // scoped settings exist, but they were dropped here, so a config restored
+    // from disk or a sync peer silently fell back to their defaults.
+    #[serde(rename = "searchReasoning", default = "default_search_reasoning")]
+    pub search_reasoning: String,
+    #[serde(rename = "updateReasoning", default = "default_reasoning_effort")]
+    pub update_reasoning: String,
+    #[serde(rename = "distillReasoning", default = "default_reasoning_effort")]
+    pub distill_reasoning: String,
     #[serde(rename = "enableTrending")]
     pub enable_trending: bool,
     #[serde(rename = "trendingPrompt")]
@@ -367,6 +376,10 @@ pub struct AIConfig {
 
 fn default_reasoning_effort() -> String {
     "auto".to_string()
+}
+
+fn default_search_reasoning() -> String {
+    "off".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

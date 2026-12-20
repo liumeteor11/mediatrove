@@ -37,7 +37,7 @@ export const AIConfigPanel: React.FC = () => {
     provider, apiKey, apiKeyProvider, model, baseUrl, maxTokens, systemPrompt,
     enableSearch, searchProvider, vertexSearchProject, vertexSearchEngine, vertexSearchLocation, yandexSearchLogin,
     omdbApiKey, tmdbApiKey, bangumiToken, enableTmdb, enableBangumi,
-    enableNetworking, reasoningEffort, searchReasoning, distillReasoning, enableTrending, trendingMode, trendingPrompt,
+    enableNetworking, reasoningEffort, searchReasoning, updateReasoning, distillReasoning, enableTrending, trendingMode, trendingPrompt,
     useSystemProxy, proxyProtocol, proxyHost, proxyPort, proxyUsername,
     setProvider, setConfig, getDecryptedApiKey, getDecryptedVertexKey, getDecryptedSerperKey, getDecryptedYandexKey, getDecryptedOmdbKey, getDecryptedTmdbKey, getDecryptedBangumiToken, getProxyUrl
   } = useAIStore();
@@ -244,10 +244,12 @@ export const AIConfigPanel: React.FC = () => {
 
     try {
         const sanitized = (baseUrl || '').trim().replace(/[\s)]+$/g, '');
+        // Only the connection is under test, so the probe never thinks: the
+        // latency it reports is time to first reply, not time spent reasoning.
         const text = await callAI([
           { role: 'system', content: 'Ping' },
           { role: 'user', content: 'Hi' }
-        ], 0.1, { configOverride: { baseURL: sanitized, apiKey: localKey, model, provider } });
+        ], 0.1, { configOverride: { baseURL: sanitized, apiKey: localKey, model, provider }, reasoningEffort: 'off' });
         if (!text) {
           throw new Error('Connection failed');
         }
@@ -303,6 +305,31 @@ export const AIConfigPanel: React.FC = () => {
   const showInput = provider === 'custom' || !isKnownModel || isManualInput;
   const modelCaps = getModelCapabilities(provider, model);
   const reasoningOptions = REASONING_LEVELS.filter(l => modelCaps.reasoningLevels.includes(l));
+  // One row per flow that has its own thinking effort, each saying what it
+  // covers. There used to be a generic "reasoning effort" row next to two
+  // scoped ones, which hid that update checks, chat and a handful of small
+  // utility calls all followed the generic one.
+  const reasoningRows: { key: 'searchReasoning' | 'updateReasoning' | 'distillReasoning' | 'reasoningEffort'; label: string; desc: string }[] = [
+    { key: 'searchReasoning', label: t('ai_config.search_reasoning_label'), desc: t('ai_config.search_reasoning_desc') },
+    { key: 'updateReasoning', label: t('ai_config.update_reasoning_label'), desc: t('ai_config.update_reasoning_desc') },
+    { key: 'distillReasoning', label: t('ai_config.distill_reasoning_label'), desc: t('ai_config.distill_reasoning_desc') },
+    { key: 'reasoningEffort', label: t('ai_config.reasoning_effort'), desc: t('ai_config.chat_reasoning_desc') }
+  ];
+  const reasoningValues: Record<(typeof reasoningRows)[number]['key'], ReasoningLevel> = {
+    searchReasoning, updateReasoning, distillReasoning, reasoningEffort
+  };
+  const setReasoning = (key: (typeof reasoningRows)[number]['key'], level: ReasoningLevel) => {
+    if (key === 'searchReasoning') setConfig({ searchReasoning: level });
+    else if (key === 'updateReasoning') setConfig({ updateReasoning: level });
+    else if (key === 'distillReasoning') setConfig({ distillReasoning: level });
+    else setConfig({ reasoningEffort: level });
+  };
+  // A stored level the current model does not offer (left over from another
+  // model) is sent as "auto"; the dropdown shows it the same way.
+  const shownLevel = (key: (typeof reasoningRows)[number]['key']): ReasoningLevel => {
+    const level = reasoningValues[key];
+    return reasoningOptions.includes(level) ? level : 'auto';
+  };
 
   return (
     <div className="bg-theme-surface border border-theme-border rounded-xl p-3 md:p-5 shadow-sm">
@@ -533,44 +560,35 @@ export const AIConfigPanel: React.FC = () => {
                 <p className="text-xs text-theme-subtext/70">
                     {modelCaps.nativeSearch ? t('ai_config.native_search_supported') : t('ai_config.native_search_unsupported')}
                 </p>
-                 <div className="flex items-center justify-between">
-                    <span className="text-sm text-theme-text">{t('ai_config.reasoning_effort')}</span>
-                    <select 
-                        value={reasoningEffort} 
-                        onChange={(e) => setConfig({ reasoningEffort: e.target.value as ReasoningLevel })}
-                        className="w-32 px-2 py-1 rounded-lg border bg-theme-bg border-theme-border text-theme-text focus:ring-2 focus:ring-theme-accent outline-none text-sm"
-                    >
-                        {reasoningOptions.map(l => (
-                            <option key={l} value={l}>{t(`ai_config.reasoning_${l}`)}</option>
-                        ))}
-                    </select>
-                </div>
-
-                <div className="flex items-center justify-between">
-                    <span className="text-sm text-theme-text">{t('ai_config.search_reasoning_label')}</span>
-                    <select
-                        value={searchReasoning}
-                        onChange={(e) => setConfig({ searchReasoning: e.target.value as ReasoningLevel })}
-                        className="w-32 px-2 py-1 rounded-lg border bg-theme-bg border-theme-border text-theme-text focus:ring-2 focus:ring-theme-accent outline-none text-sm"
-                    >
-                        {reasoningOptions.map(l => (
-                            <option key={l} value={l}>{t(`ai_config.reasoning_${l}`)}</option>
-                        ))}
-                    </select>
-                </div>
-
-                <div className="flex items-center justify-between">
-                    <span className="text-sm text-theme-text">{t('ai_config.distill_reasoning_label')}</span>
-                    <select
-                        value={distillReasoning}
-                        onChange={(e) => setConfig({ distillReasoning: e.target.value as ReasoningLevel })}
-                        className="w-32 px-2 py-1 rounded-lg border bg-theme-bg border-theme-border text-theme-text focus:ring-2 focus:ring-theme-accent outline-none text-sm"
-                    >
-                        {reasoningOptions.map(l => (
-                            <option key={l} value={l}>{t(`ai_config.reasoning_${l}`)}</option>
-                        ))}
-                    </select>
-                </div>
+                {reasoningRows.map(row => (
+                    <div key={row.key}>
+                        <div className="flex items-center justify-between gap-3">
+                            <span className="text-sm text-theme-text">{row.label}</span>
+                            {reasoningOptions.length > 0 ? (
+                                <select
+                                    value={shownLevel(row.key)}
+                                    onChange={(e) => setReasoning(row.key, e.target.value as ReasoningLevel)}
+                                    className="w-32 px-2 py-1 rounded-lg border bg-theme-bg border-theme-border text-theme-text focus:ring-2 focus:ring-theme-accent outline-none text-sm"
+                                >
+                                    {reasoningOptions.map(l => (
+                                        <option key={l} value={l}>{t(`ai_config.reasoning_${l}`)}</option>
+                                    ))}
+                                </select>
+                            ) : (
+                                <span className="text-sm text-theme-subtext">{t('ai_config.reasoning_not_adjustable')}</span>
+                            )}
+                        </div>
+                        <p className="text-xs text-theme-subtext/70">{row.desc}</p>
+                    </div>
+                ))}
+                {reasoningOptions.includes('auto') && modelCaps.autoDefault && (
+                    <p className="text-xs text-theme-subtext/70">
+                        {t('ai_config.reasoning_auto_note', { provider: providerLabel(provider), level: t(`ai_config.reasoning_${modelCaps.autoDefault}`) })}
+                    </p>
+                )}
+                {reasoningOptions.length > 0 && (
+                    <p className="text-xs text-theme-subtext/70">{t('ai_config.reasoning_fixed_off_note')}</p>
+                )}
 
                 <div className="flex items-center justify-between">
                     <span className="text-sm text-theme-text">{t('ai_config.enable_trending')}</span>
