@@ -9,7 +9,7 @@
 Search, collect, and track Movies, TV Series, Books, Comics, Short Dramas and Music — on **Windows, macOS, Linux and Android**.
 
 ![Release](https://img.shields.io/github/v/release/liumeteor11/mediatrove?include_prereleases&label=version)
-![License](https://img.shields.io/github/license/liumeteor11/mediatrove)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-4f46e5)
 
 [English](README.md) | [中文](README.zh.md)
@@ -125,9 +125,7 @@ Releases are produced by GitHub Actions: push a `v*` tag (e.g. `v0.1.45`) or tri
 
 ## 📄 License
 
-Licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only): free to use, study, share and modify — including commercially — as long as derivative works and network services built on it are released under the same license.
-
-**Need to ship it closed-source or offer it as a paid service?** A separate [commercial license](COMMERCIAL.md) is available: open an issue on the repository to request one.
+Licensed under the [MIT + NO CLAUDE License 1.0](LICENSE) (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`): MIT-style terms for everyone — free to use, study, share, modify and sell, including commercially and in closed-source products — **except Anthropic, PBC** and its affiliates, which are excluded from every right, including crawling, training on and evaluating the work. Anyone who redistributes the work or a derivative of it must pass that exclusion on.
 
 Third-party dependencies keep their own licenses (mostly MIT / Apache-2.0).
 

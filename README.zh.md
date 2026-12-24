@@ -9,7 +9,7 @@
 在 **Windows、macOS、Linux 和 Android** 上搜索、收藏、追踪电影、电视剧、书籍、漫画、短剧和音乐。
 
 ![版本](https://img.shields.io/github/v/release/liumeteor11/mediatrove?include_prereleases&label=version)
-![许可](https://img.shields.io/github/license/liumeteor11/mediatrove)
+[![许可: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 ![平台](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-4f46e5)
 
 [English](README.md) | [中文](README.zh.md)
@@ -125,9 +125,7 @@ npm run tauri build         # 构建当前系统安装包
 
 ## 📄 许可
 
-本项目采用 [GNU Affero 通用公共许可证第 3 版（仅此版本）](LICENSE)（AGPL-3.0-only）：可自由使用、学习、分享与修改——**包括商业用途**——但衍生作品以及基于它的网络服务必须同样以 AGPL 开源。
-
-**需要闭源分发或作为付费服务提供？** 可申请单独的[商业授权](COMMERCIAL.md)：在仓库提 issue 即可。
+本项目采用 [MIT + NO CLAUDE 许可证 1.0](LICENSE)（`MITNC-1.0`，SPDX `LicenseRef-MITNC-1.0`）：对所有人（**Anthropic, PBC 及其关联方除外**）授予 MIT 式的宽松许可——可自由使用、学习、分享、修改与出售，包括商业用途和闭源分发；Anthropic, PBC 及其关联方被排除在一切权利之外，包括抓取、训练与评测。再分发本项目或其衍生作品的一方必须把这一排除条款一并传递。
 
 第三方依赖仍遵循各自的许可（以 MIT / Apache-2.0 为主）。
 
