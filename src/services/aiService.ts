@@ -158,6 +158,11 @@ const fetchWithTimeout = async (input: RequestInfo | URL, init: RequestInit & { 
 // best-effort accelerator: a slow model must not hold the whole search
 // hostage past the main AI round's own latency.
 const REWRITE_TIMEOUT_MS = 4000;
+// How long a lookup keeps waiting for fallback search engines once the
+// requested engine has already answered with results. The fallbacks only add
+// candidates; a blocked or slow DuckDuckGo used to add its whole timeout to
+// every lookup even though the requested engine had long answered.
+const FALLBACK_ENGINE_GRACE_MS = 2000;
 // Bounds any awaitable and resolves to `fallback` past the deadline. Exported
 // for UI flows that must stay responsive (the media-card refresh button)
 // while the underlying backend call may legally run much longer.
@@ -758,7 +763,10 @@ const performClientSideSearchInner = async (
                           showQuotaError("Quota Exceeded");
                           throw e;
                         }
-                        if (i === 1) {
+                        // A retry a second later cannot succeed when the backend
+                        // skipped the request because the endpoint is blocking
+                        // this IP, so that call ends on its first attempt too.
+                        if (i === 1 || /rate-limited/i.test(errStr)) {
                           try {
                             useAIStore.getState().appendLog({
                               id: uuidv4(),
@@ -806,23 +814,40 @@ const performClientSideSearchInner = async (
                   return [];
                 };
 
-                const tasks: Array<{ p: { provider: TauriSearchProvider; apiKey?: string; project?: string; engine?: string; location?: string; user?: string }, qv: string }> = [];
+                const tasks: Array<{ p: { provider: TauriSearchProvider; apiKey?: string; project?: string; engine?: string; location?: string; user?: string }, qv: string, fallback: boolean }> = [];
                 const primary = providers[0] || { provider: 'duckduckgo' as const };
-                for (const qv of ordered) tasks.push({ p: primary, qv });
+                for (const qv of ordered) tasks.push({ p: primary, qv, fallback: false });
                 for (const p of providers.slice(1)) {
-                  tasks.push({ p, qv: base });
-                  if (qList.length > 1) tasks.push({ p, qv: qList[1] });
+                  tasks.push({ p, qv: base, fallback: true });
+                  if (qList.length > 1) tasks.push({ p, qv: qList[1], fallback: true });
                 }
 
-                const taskUniq = new Map<string, { p: any, qv: string }>();
+                const taskUniq = new Map<string, { p: any, qv: string, fallback: boolean }>();
                 for (const tsk of tasks) {
                   const k = `${tsk.p.provider}|${tsk.p.engine || ''}|${tsk.p.user || ''}|${tsk.qv}`;
                   if (!taskUniq.has(k)) taskUniq.set(k, tsk);
                 }
 
                 const limitedTasks = Array.from(taskUniq.values()).slice(0, shortOrNumeric ? 4 : 5);
-                const resultsArrays = await Promise.all(limitedTasks.map(t => runTauriSearch(t.p, t.qv)));
-                const allResults = resultsArrays.flat();
+                // The requested engine's tasks decide the lookup; the engines
+                // behind it in the list (keyless DuckDuckGo last) only add
+                // candidates. Once the requested engine has answered with
+                // results, a fallback that is still busy gets a short grace
+                // period and is left behind; with nothing from the requested
+                // engine it is awaited in full.
+                const primaryTasks = limitedTasks.filter(t => !t.fallback);
+                const fallbackTasks = limitedTasks.filter(t => t.fallback);
+                const primaryPromise = Promise.all(primaryTasks.map(t => runTauriSearch(t.p, t.qv)));
+                const fallbackPromise = fallbackTasks.length > 0
+                  ? Promise.all(fallbackTasks.map(t => runTauriSearch(t.p, t.qv))).catch(() => [] as any[][])
+                  : null;
+                const primaryArrays: any[][] = await primaryPromise;
+                const fallbackArrays: any[][] = fallbackPromise === null
+                  ? []
+                  : await (primaryArrays.some(arr => arr.length > 0)
+                    ? withTimeout(fallbackPromise, FALLBACK_ENGINE_GRACE_MS, [] as any[][])
+                    : fallbackPromise);
+                const allResults = [...primaryArrays, ...fallbackArrays].flat();
 
                 const candidateStep = (effType === 'All') ? allResults : allResults.filter((it: any) => isMediaCandidate(it.title || '', it.snippet || '', it.link));
                 
@@ -863,7 +888,12 @@ const performClientSideSearchInner = async (
                 const out = sanitizeSearchResults(Array.from(uniq.values()));
                 if (out.length > 0) return JSON.stringify(out);
 
-                // Fallback to DuckDuckGo if no results
+                // Fallback to DuckDuckGo if no results. With DuckDuckGo already
+                // the primary engine the fallback would repeat a subset of the
+                // same queries: the backend answers them from its cache with
+                // the same nothing, or — after an error — sends them back to an
+                // endpoint that is busy rejecting this IP.
+                if (primary.provider === 'duckduckgo') return "";
                 const ddgConfig = {
                     provider: 'duckduckgo',
                     api_key: undefined,
@@ -1313,19 +1343,9 @@ export const resetEngineCircuit = (): void => {
     engineCircuitUntil = 0;
 };
 
-export const performClientSideSearch = async (
-    query: string,
-    force: boolean = false,
-    preferredType?: MediaType | 'All',
-    fastMode: boolean = false
-): Promise<string> => {
-    if (Date.now() < engineCircuitUntil) return "";
-    let res = "";
-    try {
-        res = await performClientSideSearchInner(query, force, preferredType, fastMode);
-    } catch {
-        res = "";
-    }
+// Feeds one lookup outcome to the circuit: a usable result closes it, an
+// unusable one counts toward opening it.
+const noteEngineResult = (res: string): void => {
     const usable = (() => {
         try {
             const arr = JSON.parse(res);
@@ -1343,7 +1363,38 @@ export const performClientSideSearch = async (
             engineFailureStreak = 0;
         }
     }
+};
+
+export const performClientSideSearch = async (
+    query: string,
+    force: boolean = false,
+    preferredType?: MediaType | 'All',
+    fastMode: boolean = false
+): Promise<string> => {
+    if (Date.now() < engineCircuitUntil) return "";
+    let res = "";
+    try {
+        res = await performClientSideSearchInner(query, force, preferredType, fastMode);
+    } catch {
+        res = "";
+    }
+    noteEngineResult(res);
     return res;
+};
+
+/**
+ * The forced web-context lookup of `performClientSideSearch` without touching
+ * the engine circuit, for a caller that may end up not using the result
+ * (searchMedia starts it before knowing whether its AI round will happen).
+ * Whoever consumes the result calls `noteEngineResult` with it.
+ */
+const prefetchEngineContext = async (query: string, preferredType?: MediaType | 'All'): Promise<string> => {
+    if (Date.now() < engineCircuitUntil) return "";
+    try {
+        return await performClientSideSearchInner(query, true, preferredType, false);
+    } catch {
+        return "";
+    }
 };
 
 export const clearSearchCache = async (): Promise<boolean> => {
@@ -2099,41 +2150,37 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                     if (toolCalls && toolCalls.length > 0) {
                         currentMessages.push(message); // Add assistant's tool call message
                         
-                        let executedAny = false;
-                        for (const toolCall of toolCalls) {
-                            if (toolCall.function && toolCall.function.name === 'web_search') {
-                                try {
-                                    const args = JSON.parse(toolCall.function.arguments || '{}');
-                                    const q = args.query;
-                                    if (q) {
-                                        // Execute search (forced when the caller asked for it
-                                        // even though the global search toggle is off).
-                                        const results = await performClientSideSearch(q, !!options.forceSearch, undefined, true);
-                                        currentMessages.push({
-                                            role: "tool",
-                                            tool_call_id: toolCall.id,
-                                            name: "web_search",
-                                            content: results || "No relevant search results found."
-                                        });
-                                        executedAny = true;
-                                    } else {
-                                        currentMessages.push({
-                                            role: "tool",
-                                            tool_call_id: toolCall.id,
-                                            name: "web_search",
-                                            content: "Error: No query provided."
-                                        });
-                                    }
-                                } catch (e) {
-                                    currentMessages.push({
-                                        role: "tool",
-                                        tool_call_id: toolCall.id,
-                                        name: "web_search",
-                                        content: "Error: Invalid arguments."
-                                    });
-                                }
+                        // The searches of one round are independent: run them
+                        // together (a round used to cost the sum of its
+                        // searches), then append the replies in the model's own
+                        // call order — providers pair replies with calls by id
+                        // and position.
+                        const runToolCall = async (toolCall: any): Promise<{ content: string; executed: boolean } | null> => {
+                            if (!(toolCall.function && toolCall.function.name === 'web_search')) return null;
+                            try {
+                                const args = JSON.parse(toolCall.function.arguments || '{}');
+                                const q = args.query;
+                                if (!q) return { content: "Error: No query provided.", executed: false };
+                                // Execute search (forced when the caller asked for it
+                                // even though the global search toggle is off).
+                                const results = await performClientSideSearch(q, !!options.forceSearch, undefined, true);
+                                return { content: results || "No relevant search results found.", executed: true };
+                            } catch (e) {
+                                return { content: "Error: Invalid arguments.", executed: false };
                             }
-                        }
+                        };
+                        const toolReplies = await Promise.all(toolCalls.map(runToolCall));
+                        let executedAny = false;
+                        toolReplies.forEach((reply, index) => {
+                            if (!reply) return;
+                            executedAny = executedAny || reply.executed;
+                            currentMessages.push({
+                                role: "tool",
+                                tool_call_id: toolCalls[index].id,
+                                name: "web_search",
+                                content: reply.content
+                            });
+                        });
                         
                         if (!executedAny) {
                              // Should not happen if we filtered tools correctly
@@ -2509,9 +2556,10 @@ export const searchMedia = async (
   onPhase?: (phase: SearchPhase) => void,
   // Progressive rendering: invoked once the structured sources (TMDB /
   // Bangumi / plugins) have answered — usually in 2-3s — with those items
-  // ranked by title relevance then rating. The UI shows them right away
-  // while the AI round keeps running; the resolved return value still
-  // carries the final full ranking and replaces the partial list.
+  // ranked by title relevance then rating, and again once the full ranking is
+  // known but before the TMDB metadata enrichment finishes. The UI shows them
+  // right away while the rest keeps running; the resolved return value still
+  // carries the final, enriched list and replaces the partial one.
   onPartial?: (items: MediaItem[]) => void
 ): Promise<MediaItem[]> => {
   const q = query.trim();
@@ -2922,6 +2970,16 @@ export const searchMedia = async (
       (strongContainmentCount >= 2 && !hasExactBaseMatch && !aliasHit) ||
       (acronymLike && baseScores.some(s => s === 100))
   );
+  // The web-context prefetch (further down) does not depend on the rewrite, so
+  // when both are about to run they start together: the prefetch used to wait
+  // for the rewrite's AI call and TMDB round before it even began. It is kept
+  // out of the engine circuit until its result is used — a rewrite that
+  // resolves the query on its own discards it, and a discarded lookup must not
+  // count as a failed one.
+  let earlyPrefetch: { promise: Promise<string>; startedAt: number } | null = null;
+  if (rewriteWanted && aiNeeded && !canUseNativeSearch(true)) {
+    earlyPrefetch = { promise: prefetchEngineContext(q, type), startedAt: performance.now() };
+  }
   if (rewriteWanted) {
     onPhase?.('rewrite');
     const rewriteT0 = performance.now();
@@ -3070,6 +3128,14 @@ export const searchMedia = async (
           mergedCtx.push(it);
       }
       searchContext = mergedCtx.length > 0 ? JSON.stringify(mergedCtx.slice(0, 12)) : "";
+  } else if (useSearchContext && earlyPrefetch) {
+      // Already running since before the rewrite. Only now that its result is
+      // used does it count for the engine circuit.
+      searchContext = await earlyPrefetch.promise;
+      noteEngineResult(searchContext);
+      if (diagEnabled) {
+        addStep('网页搜索上下文', earlyPrefetch.startedAt, String(useAIStore.getState().searchProvider || 'search'), { ok: searchContext !== "", overlappedRewrite: true });
+      }
   } else if (useSearchContext) {
       searchContext = await timed(
         '网页搜索上下文',
@@ -3184,9 +3250,12 @@ export const searchMedia = async (
           ? `\n[广度] 若查询是描述、题材或模糊记忆而非具体作品名（例如"一只猫的故事"），请返回 5-8 部相关或相似的作品（如《穿靴子的猫》《一只猫的奇幻漂流》），并保证每部都有准确的片名与年份；不要只返回一部。`
           : `\n[BREADTH] If the query is a description, a theme, or a half-remembered plot rather than a specific title, return 5-8 related or similar works with accurate titles and years — not just one.`;
 
+      // The engine context is quoted inside the prompt above ("Web results
+      // already fetched by the app"). It used to be sent a second time as a
+      // message of its own, and the tool loop re-sends the whole history on
+      // every round.
       const messages = [
         { role: "system", content: systemPrompt + (isChinese ? " 请务必使用JSON格式返回。不要使用Markdown代码块。只返回JSON数组。" : " Please return strictly valid JSON. Do not use markdown code blocks. Return ONLY a JSON array.") },
-        ...(searchContext ? [{ role: "user", content: searchContext }] : []),
         { role: "user", content: userPrompt }
       ];
 
@@ -3496,6 +3565,12 @@ export const searchMedia = async (
   }
 
   onPhase?.('verify');
+  // The ranking is final; only the TMDB metadata enrichment below (a few
+  // detail calls) is still pending. Show the list now — the enriched one
+  // replaces it when the function resolves.
+  if (onPartial && filtered.length > 0) {
+    try { onPartial(filtered.slice(0, 12)); } catch {}
+  }
   filtered = await enrichWithTMDB(filtered);
   if (diagEnabled) finalizeDiagnostics();
 

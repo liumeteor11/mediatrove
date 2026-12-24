@@ -1018,3 +1018,598 @@ fn test_should_overwrite_poster() {
     // Legacy peer without timestamps: keep the old always-overwrite behavior.
     assert!(should_overwrite_poster(Some(200), None, true));
 }
+
+// --- DuckDuckGo HTML endpoint circuit ---
+
+/// A tiny HTTP/1.1 server for the DuckDuckGo tests: answers each path with a
+/// scripted (status, content type, body) and records every request line, so a
+/// test can assert which endpoint was or was not asked.
+async fn spawn_scripted_http_server(
+    routes: Vec<(&'static str, u16, &'static str, &'static str)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = routes.clone();
+            let hits = recorded.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).to_string();
+                let line = head.lines().next().unwrap_or("").to_string();
+                hits.lock().unwrap().push(line.clone());
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, content_type, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _, _)| path.starts_with(prefix))
+                    .map(|(_, status, content_type, body)| (*status, *content_type, *body))
+                    .unwrap_or((404, "text/plain", "not found"));
+                let reason = match status {
+                    200 => "OK",
+                    202 => "Accepted",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+fn ddg_test_client() -> reqwest::Client {
+    // Straight to the local server, never through a proxy set up on the machine.
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+fn ddg_test_endpoints(base: &str) -> crate::DdgEndpoints {
+    crate::DdgEndpoints {
+        ia: format!("{base}/ia?q="),
+        ia_tail: String::new(),
+        html: format!("{base}/html?q="),
+    }
+}
+
+fn ddg_hits(hits: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, path: &str) -> usize {
+    hits.lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains(path))
+        .count()
+}
+
+const DDG_IA_EMPTY: &str =
+    r#"{"Heading":"","AbstractText":"","AbstractURL":"","RelatedTopics":[]}"#;
+const DDG_IA_ABOUT_INCEPTION: &str = r#"{"Heading":"Inception","AbstractText":"A 2010 science fiction film written and directed by Christopher Nolan.","AbstractURL":"https://en.wikipedia.org/wiki/Inception","RelatedTopics":[{"Text":"Christopher Nolan","FirstURL":"https://en.wikipedia.org/wiki/Christopher_Nolan"}]}"#;
+const DDG_CHALLENGE_PAGE: &str = "<html><body>Unfortunately, bots use DuckDuckGo too. Please complete the following challenge.</body></html>";
+const DDG_HTML_TWO_RESULTS: &str = r#"<html><body>
+<div class="result"><a class="result__a" href="https://en.wikipedia.org/wiki/Inception">Inception - Wikipedia</a><a class="result__snippet">2010 science fiction film</a></div>
+<div class="result"><a class="result__a" href="https://www.imdb.com/title/tt1375666/">Inception (2010) - IMDb</a><a class="result__snippet">Directed by Christopher Nolan</a></div>
+</body></html>"#;
+
+#[test]
+fn test_is_bot_challenge_status() {
+    use reqwest::StatusCode;
+    assert!(
+        crate::is_bot_challenge(StatusCode::ACCEPTED),
+        "202 is the challenge page"
+    );
+    assert!(crate::is_bot_challenge(StatusCode::FORBIDDEN));
+    for ok in [
+        StatusCode::OK,
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        assert!(
+            !crate::is_bot_challenge(ok),
+            "{ok} is not the bot challenge"
+        );
+    }
+}
+
+#[test]
+fn test_ddg_html_circuit_opens_then_lets_one_probe_through() {
+    use crate::{DdgHtmlCircuit, DDG_HTML_COOLDOWN_MS};
+    let mut circuit = DdgHtmlCircuit::default();
+    assert!(
+        !circuit.is_open(5_000),
+        "closed until an endpoint answers with the challenge"
+    );
+
+    circuit.trip(5_000);
+    assert!(circuit.is_open(5_000));
+    assert!(
+        circuit.is_open(5_000 + DDG_HTML_COOLDOWN_MS - 1),
+        "skipped for the whole cool-down"
+    );
+    assert!(
+        !circuit.is_open(5_000 + DDG_HTML_COOLDOWN_MS),
+        "then a probe is allowed"
+    );
+
+    // A probe that is challenged again restarts the cool-down from that moment.
+    circuit.trip(5_000 + DDG_HTML_COOLDOWN_MS);
+    assert!(circuit.is_open(5_000 + 2 * DDG_HTML_COOLDOWN_MS - 1));
+    assert!(!circuit.is_open(5_000 + 2 * DDG_HTML_COOLDOWN_MS));
+}
+
+#[tokio::test]
+async fn test_duckduckgo_challenge_skips_html_until_the_cooldown_passes() {
+    use crate::{duckduckgo_search_at, DdgEndpoints, DdgHtmlCircuit};
+    let (base, hits) = spawn_scripted_http_server(vec![
+        ("/ia", 200, "application/json", DDG_IA_EMPTY),
+        ("/html", 202, "text/html", DDG_CHALLENGE_PAGE),
+    ])
+    .await;
+    let endpoints: DdgEndpoints = ddg_test_endpoints(&base);
+    let client = ddg_test_client();
+    let circuit = std::sync::Mutex::new(DdgHtmlCircuit::default());
+    let start = 1_000_000u64;
+
+    let first =
+        duckduckgo_search_at(&client, "some long-tail query", &endpoints, &circuit, start).await;
+    let err = first.expect_err(
+        "no Instant Answer and a challenged HTML endpoint must be reported, not cached as empty",
+    );
+    assert!(err.to_string().contains("rate-limited"), "{err}");
+    assert_eq!(ddg_hits(&hits, "/html"), 1);
+
+    // Every call inside the cool-down asks Instant Answer only.
+    for offset in [10u64, 20_000, crate::DDG_HTML_COOLDOWN_MS - 1] {
+        let again = duckduckgo_search_at(
+            &client,
+            "another query",
+            &endpoints,
+            &circuit,
+            start + offset,
+        )
+        .await;
+        assert!(again
+            .expect_err("still cooling down")
+            .to_string()
+            .contains("rate-limited"));
+    }
+    assert_eq!(
+        ddg_hits(&hits, "/html"),
+        1,
+        "the HTML endpoint must not be asked while it is blocking"
+    );
+    assert_eq!(
+        ddg_hits(&hits, "/ia"),
+        4,
+        "Instant Answer is a separate endpoint and keeps being asked"
+    );
+
+    // Once the cool-down has passed the endpoint is probed again.
+    let probe = duckduckgo_search_at(
+        &client,
+        "another query",
+        &endpoints,
+        &circuit,
+        start + crate::DDG_HTML_COOLDOWN_MS,
+    )
+    .await;
+    assert!(probe
+        .expect_err("the probe is challenged too")
+        .to_string()
+        .contains("rate-limited"));
+    assert_eq!(ddg_hits(&hits, "/html"), 2);
+}
+
+#[tokio::test]
+async fn test_duckduckgo_keeps_instant_answer_results_while_html_is_blocked() {
+    use crate::{duckduckgo_search_at, DdgHtmlCircuit};
+    let (base, hits) = spawn_scripted_http_server(vec![
+        ("/ia", 200, "application/json", DDG_IA_ABOUT_INCEPTION),
+        ("/html", 202, "text/html", DDG_CHALLENGE_PAGE),
+    ])
+    .await;
+    let endpoints = ddg_test_endpoints(&base);
+    let client = ddg_test_client();
+    let circuit = std::sync::Mutex::new(DdgHtmlCircuit::default());
+    let now = 2_000_000u64;
+
+    // A "site:" query needs the HTML endpoint even when Instant Answer answered.
+    let first = duckduckgo_search_at(
+        &client,
+        "site:imdb.com Inception",
+        &endpoints,
+        &circuit,
+        now,
+    )
+    .await;
+    let items =
+        first.expect("Instant Answer results stand on their own when the HTML endpoint fails");
+    assert_eq!(items.len(), 2, "abstract + one related topic");
+    assert_eq!(items[0].link, "https://en.wikipedia.org/wiki/Inception");
+    assert!(
+        circuit.lock().unwrap().is_open(now),
+        "the challenge opened the circuit"
+    );
+
+    let second = duckduckgo_search_at(
+        &client,
+        "site:imdb.com Inception",
+        &endpoints,
+        &circuit,
+        now + 1_000,
+    )
+    .await;
+    let items = second.expect("still the Instant Answer results, not an error");
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        ddg_hits(&hits, "/html"),
+        1,
+        "the blocked endpoint is left alone"
+    );
+}
+
+#[tokio::test]
+async fn test_duckduckgo_healthy_endpoints_behave_as_before() {
+    use crate::{duckduckgo_search_at, DdgHtmlCircuit};
+    let (base, hits) = spawn_scripted_http_server(vec![
+        ("/ia", 200, "application/json", DDG_IA_ABOUT_INCEPTION),
+        ("/html", 200, "text/html", DDG_HTML_TWO_RESULTS),
+    ])
+    .await;
+    let endpoints = ddg_test_endpoints(&base);
+    let client = ddg_test_client();
+    let circuit = std::sync::Mutex::new(DdgHtmlCircuit::default());
+    let now = 3_000_000u64;
+
+    // Instant Answer answered and the query has no "site:": no HTML request.
+    let items = duckduckgo_search_at(&client, "Inception", &endpoints, &circuit, now)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(ddg_hits(&hits, "/ia"), 1);
+    assert_eq!(ddg_hits(&hits, "/html"), 0);
+
+    // "site:" asks the HTML endpoint and merges its results after Instant
+    // Answer's, without duplicating a link.
+    let merged = duckduckgo_search_at(
+        &client,
+        "site:imdb.com Inception",
+        &endpoints,
+        &circuit,
+        now,
+    )
+    .await
+    .unwrap();
+    let links: Vec<&str> = merged.iter().map(|i| i.link.as_str()).collect();
+    assert_eq!(
+        links,
+        vec![
+            "https://en.wikipedia.org/wiki/Inception",
+            "https://en.wikipedia.org/wiki/Christopher_Nolan",
+            "https://www.imdb.com/title/tt1375666/",
+        ]
+    );
+    assert!(
+        !circuit.lock().unwrap().is_open(now),
+        "a healthy endpoint never opens the circuit"
+    );
+}
+
+#[tokio::test]
+async fn test_duckduckgo_other_html_failure_is_still_an_empty_result() {
+    use crate::{duckduckgo_search_at, DdgHtmlCircuit};
+    let (base, hits) = spawn_scripted_http_server(vec![
+        ("/ia", 200, "application/json", DDG_IA_EMPTY),
+        ("/html", 500, "text/html", "server error page"),
+    ])
+    .await;
+    let endpoints = ddg_test_endpoints(&base);
+    let client = ddg_test_client();
+    let circuit = std::sync::Mutex::new(DdgHtmlCircuit::default());
+
+    // Only the bot challenge is treated as rate limiting; any other failure
+    // keeps yielding an empty list, as it always did.
+    let items = duckduckgo_search_at(&client, "some query", &endpoints, &circuit, 4_000_000)
+        .await
+        .unwrap();
+    assert!(items.is_empty());
+    assert!(!circuit.lock().unwrap().is_open(4_000_000));
+    let again = duckduckgo_search_at(&client, "some query", &endpoints, &circuit, 4_001_000)
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(
+        ddg_hits(&hits, "/html"),
+        2,
+        "a plain failure does not stop later requests"
+    );
+}
+
+#[test]
+fn test_proxy_config_key_follows_the_configured_proxy() {
+    use crate::proxy_config_key;
+    assert_eq!(
+        proxy_config_key(Some("http://127.0.0.1:7897"), Some(true)),
+        Some("custom:http://127.0.0.1:7897".to_string()),
+        "a custom proxy wins over the system setting"
+    );
+    assert_eq!(
+        proxy_config_key(Some("socks5://127.0.0.1:1080"), None),
+        Some("custom:socks5://127.0.0.1:1080".to_string())
+    );
+    assert_eq!(
+        proxy_config_key(None, None),
+        None,
+        "no proxy and system proxy off: nothing to build"
+    );
+    assert_eq!(
+        proxy_config_key(Some(""), Some(false)),
+        None,
+        "an empty custom proxy is no proxy"
+    );
+    // System proxy on without a custom proxy depends on the environment and
+    // the OS setting; it must produce a key, and the same inputs twice must
+    // produce the same key.
+    let a = proxy_config_key(None, Some(true));
+    let b = proxy_config_key(None, Some(true));
+    assert!(a.is_some());
+    assert_eq!(a, b);
+}
+
+#[test]
+fn test_cached_or_insert_builds_once_and_retries_failed_builds() {
+    use crate::cached_or_insert;
+    let mut cache = std::collections::HashMap::new();
+    let mut builds = 0;
+
+    let first = cached_or_insert(&mut cache, "custom:a", || {
+        builds += 1;
+        Some("client-a".to_string())
+    });
+    let second = cached_or_insert(&mut cache, "custom:a", || {
+        builds += 1;
+        Some("client-a-rebuilt".to_string())
+    });
+    assert_eq!(first.as_deref(), Some("client-a"));
+    assert_eq!(
+        second.as_deref(),
+        Some("client-a"),
+        "the same configuration reuses what was built"
+    );
+    assert_eq!(builds, 1);
+
+    assert!(cached_or_insert(&mut cache, "custom:broken", || {
+        builds += 1;
+        None::<String>
+    })
+    .is_none());
+    assert!(
+        cached_or_insert(&mut cache, "custom:broken", || {
+            builds += 1;
+            Some("late-success".to_string())
+        })
+        .is_some(),
+        "a configuration that failed to build is retried next time, not remembered as missing"
+    );
+    assert_eq!(builds, 3);
+    assert_eq!(cache.len(), 2);
+}
+
+// --- DeepSeek Search API: one bounded attempt, one retry ---
+
+/// An HTTP/1.1 server answering each accepted connection with the next
+/// scripted reply: a complete response, or headers plus a partial body that
+/// then stalls (the way the Search API occasionally hangs after sending its
+/// headers). Records every request line.
+async fn spawn_sequential_http_server(
+    replies: Vec<(u16, &'static str, &'static str, bool)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = hits.clone();
+    let replies = std::sync::Arc::new(std::sync::Mutex::new(replies.into_iter()));
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let hits = recorded.clone();
+            let next = replies.lock().unwrap().next();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).to_string();
+                hits.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or("").to_string());
+                let Some((status, content_type, body, stall)) = next else {
+                    return;
+                };
+                let reason = match status {
+                    200 => "OK",
+                    402 => "Payment Required",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                // A stalled reply announces more body than it ever sends.
+                let length = if stall { body.len() + 200 } else { body.len() };
+                let response = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status, reason, content_type, length, body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                if stall {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/v1/tools/search"), hits)
+}
+
+const DEEPSEEK_SEARCH_OK: &str = r#"{"results":[{"title":"Inception","url":"https://example.com/inception","snippet":"A 2010 film","summary":"longer text"},{"title":"","url":"","snippet":"dropped"}]}"#;
+
+#[tokio::test]
+async fn test_deepseek_search_parses_results() {
+    let (url, hits) =
+        spawn_sequential_http_server(vec![(200, "application/json", DEEPSEEK_SEARCH_OK, false)])
+            .await;
+    let items = crate::deepseek_search_with(
+        &ddg_test_client(),
+        &url,
+        "inception",
+        "k",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1, "items without title and url are dropped");
+    assert_eq!(items[0].title, "Inception");
+    assert_eq!(items[0].link, "https://example.com/inception");
+    assert_eq!(items[0].snippet, "A 2010 film");
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_deepseek_search_retries_a_body_that_stalls_after_the_headers() {
+    // First connection: headers and the start of a body, then silence (the
+    // hang seen live, where the body only ended at the 120 s read timeout).
+    // Second connection: a normal answer.
+    let (url, hits) = spawn_sequential_http_server(vec![
+        (
+            200,
+            "application/json",
+            r#"{"results":[{"title":"half"#,
+            true,
+        ),
+        (200, "application/json", DEEPSEEK_SEARCH_OK, false),
+    ])
+    .await;
+    let started = std::time::Instant::now();
+    let items = crate::deepseek_search_with(
+        &ddg_test_client(),
+        &url,
+        "inception",
+        "k",
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        2,
+        "the stalled attempt is retried once on a fresh request"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "the stalled body must not be waited out"
+    );
+}
+
+#[tokio::test]
+async fn test_deepseek_search_gives_up_after_two_stalled_attempts() {
+    let (url, hits) = spawn_sequential_http_server(vec![
+        (200, "application/json", r#"{"results":["#, true),
+        (200, "application/json", r#"{"results":["#, true),
+    ])
+    .await;
+    let started = std::time::Instant::now();
+    let err = crate::deepseek_search_with(
+        &ddg_test_client(),
+        &url,
+        "inception",
+        "k",
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .expect_err("two stalled attempts must fail");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(hits.lock().unwrap().len(), 2);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn test_deepseek_search_does_not_retry_a_rejected_request() {
+    // 402 (no balance) and 429 (quota) are answers, not glitches.
+    for (status, expected) in [
+        (402u16, "DeepSeek Search API Error (402 Payment Required)"),
+        (429, "Quota Exceeded"),
+    ] {
+        let (url, hits) = spawn_sequential_http_server(vec![(
+            status,
+            "application/json",
+            r#"{"error":{"message":"rejected"}}"#,
+            false,
+        )])
+        .await;
+        let err = crate::deepseek_search_with(
+            &ddg_test_client(),
+            &url,
+            "inception",
+            "k",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a rejected request must fail");
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            1,
+            "status {status} must not be retried"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_deepseek_search_retries_a_server_error() {
+    let (url, hits) = spawn_sequential_http_server(vec![
+        (500, "text/plain", "oops", false),
+        (200, "application/json", DEEPSEEK_SEARCH_OK, false),
+    ])
+    .await;
+    let items = crate::deepseek_search_with(
+        &ddg_test_client(),
+        &url,
+        "inception",
+        "k",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(hits.lock().unwrap().len(), 2);
+}
