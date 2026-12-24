@@ -1,5 +1,6 @@
 use tauri::{command, AppHandle, State, Manager, Emitter};
 use std::sync::Arc;
+use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use reqwest::Client;
@@ -56,6 +57,12 @@ struct AppState {
     proxy_client: Client,  // For Google/Serper/Images (Needs Proxy)
     direct_client: Client, // For Moonshot/Domestic APIs (No Proxy)
     search_cache: RwLock<HashMap<String, SearchCacheEntry>>,
+    // HTTP clients built for a proxy configuration, kept for reuse so
+    // successive requests share pooled connections instead of handshaking again.
+    route_clients: RwLock<HashMap<String, Client>>,
+    // DuckDuckGo's HTML endpoint stops answering this IP for minutes once it
+    // shows a bot challenge; see DDG_HTML_COOLDOWN_MS.
+    ddg_html: Mutex<DdgHtmlCircuit>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +123,72 @@ struct FetchPageConfig {
 const AI_CONNECT_TIMEOUT_SECS: u64 = 20;
 const AI_READ_TIMEOUT_SECS: u64 = 120;
 const AI_TOTAL_TIMEOUT_SECS: u64 = 600;
+
+/// Identifies the proxy configuration `client_with_proxy` builds for these
+/// settings, so one client can serve every request that shares it. `None`
+/// means that call would not build one (no custom proxy, system proxy off).
+/// Everything the builder reads is part of the key, so a proxy that changes
+/// while the app runs still yields a new client.
+fn proxy_config_key(proxy_url: Option<&str>, use_system_proxy: Option<bool>) -> Option<String> {
+    if let Some(url) = proxy_url {
+        if !url.is_empty() {
+            return Some(format!("custom:{url}"));
+        }
+    }
+    if !use_system_proxy.unwrap_or(false) {
+        return None;
+    }
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let mut key = format!(
+        "env:{}|{}|{}|{}|{}|{}",
+        var("ALL_PROXY"),
+        var("all_proxy"),
+        var("HTTP_PROXY"),
+        var("http_proxy"),
+        var("HTTPS_PROXY"),
+        var("https_proxy")
+    );
+    #[cfg(target_os = "windows")]
+    {
+        key.push_str("|win:");
+        key.push_str(&system_proxy_setting());
+    }
+    Some(key)
+}
+
+/// The Windows system proxy setting as the builder sees it: enabled flag and
+/// server list.
+#[cfg(target_os = "windows")]
+fn system_proxy_setting() -> String {
+    let settings = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    match settings {
+        Ok(settings) => {
+            let enabled = settings.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
+            let server = settings
+                .get_value::<String, _>("ProxyServer")
+                .unwrap_or_default();
+            format!("{enabled}:{server}")
+        }
+        Err(_) => "unreadable".to_string(),
+    }
+}
+
+/// `cache[key]`, building it with `build` the first time. A build that yields
+/// `None` is not remembered, so the caller re-tries it next time exactly as it
+/// would without a cache.
+fn cached_or_insert<T: Clone>(
+    cache: &mut HashMap<String, T>,
+    key: &str,
+    build: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(hit) = cache.get(key) {
+        return Some(hit.clone());
+    }
+    let built = build()?;
+    cache.insert(key.to_string(), built.clone());
+    Some(built)
+}
 
 fn client_with_proxy(proxy_url: Option<String>, use_system_proxy: Option<bool>) -> Option<Client> {
     if let Some(url) = proxy_url {
@@ -376,27 +449,63 @@ async fn serper_search(client: &Client, query: &str, api_key: &str, search_type:
 /// Bearer-authenticated with the same key as the chat API, backed by their
 /// in-house engine. Results come back ranked (rerank_score); the query is
 /// capped at 128 chars by the provider.
-async fn deepseek_search(client: &Client, query: &str, api_key: &str) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+const DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
+/// Total budget for one DeepSeek Search API call — headers and body together.
+/// Normal answers take 0.3-0.6 s; the API occasionally sends the headers and
+/// then stalls the body until the HTTP client gives up (seen live: 120 s
+/// until the read timeout fired, and one answer that took 55 s), so the whole
+/// exchange is bounded and a timed-out or broken attempt is retried once on a
+/// fresh request. An API answer (4xx) is final.
+const DEEPSEEK_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One attempt's outcome: an answer, a failure worth another attempt, or a
+/// final error to report as is.
+enum DeepSeekAttempt {
+    Done(Vec<SearchResultItem>),
+    Retry(Box<dyn Error + Send + Sync>),
+    Fail(Box<dyn Error + Send + Sync>),
+}
+
+async fn deepseek_search_once(
+    client: &Client,
+    url: &str,
+    query: &str,
+    api_key: &str,
+) -> DeepSeekAttempt {
     let q: String = query.chars().take(128).collect();
-    let fut = client
-        .post("https://api.deepseek.com/v1/tools/search")
+    let resp = match client
+        .post(url)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({ "query": q, "count": 8 }))
-        .send();
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(30), fut)
-        .await??;
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return DeepSeekAttempt::Retry(e.into()),
+    };
 
-    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err("DeepSeek Search Quota Exceeded (429). Please check your API key billing/quota.".into());
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return DeepSeekAttempt::Fail(
+            "DeepSeek Search Quota Exceeded (429). Please check your API key billing/quota.".into(),
+        );
     }
-    if !resp.status().is_success() {
-        let status = resp.status();
+    if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("DeepSeek Search API Error ({}): {}", status, text).into());
+        let err: Box<dyn Error + Send + Sync> =
+            format!("DeepSeek Search API Error ({}): {}", status, text).into();
+        return if status.is_server_error() {
+            DeepSeekAttempt::Retry(err)
+        } else {
+            DeepSeekAttempt::Fail(err)
+        };
     }
 
-    let resp = resp.json::<Value>().await?;
+    let resp = match resp.json::<Value>().await {
+        Ok(v) => v,
+        Err(e) => return DeepSeekAttempt::Retry(e.into()),
+    };
     let mut results = Vec::new();
     if let Some(items) = resp["results"].as_array() {
         for item in items {
@@ -418,7 +527,50 @@ async fn deepseek_search(client: &Client, query: &str, api_key: &str) -> Result<
             });
         }
     }
-    Ok(results)
+    DeepSeekAttempt::Done(results)
+}
+
+async fn deepseek_search_with(
+    client: &Client,
+    url: &str,
+    query: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+    let mut last_err: Option<Box<dyn Error + Send + Sync>> = None;
+    for attempt in 0..2 {
+        let outcome =
+            tokio::time::timeout(timeout, deepseek_search_once(client, url, query, api_key))
+                .await
+                .unwrap_or_else(|_| DeepSeekAttempt::Retry("DeepSeek Search API timed out".into()));
+        match outcome {
+            DeepSeekAttempt::Done(items) => return Ok(items),
+            DeepSeekAttempt::Fail(e) => return Err(e),
+            DeepSeekAttempt::Retry(e) => {
+                last_err = Some(if attempt == 0 {
+                    format!("DeepSeek Search API attempt failed, retried once: {}", e).into()
+                } else {
+                    e
+                });
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "DeepSeek Search API failed".into()))
+}
+
+async fn deepseek_search(
+    client: &Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+    deepseek_search_with(
+        client,
+        DEEPSEEK_SEARCH_URL,
+        query,
+        api_key,
+        DEEPSEEK_SEARCH_TIMEOUT,
+    )
+    .await
 }
 
 
@@ -536,15 +688,104 @@ fn parse_duckduckgo_ia(resp: &Value) -> Vec<SearchResultItem> {
     results
 }
 
-async fn duckduckgo_search(client: &Client, query: &str) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
-    // Try API first (Instant Answer)
+/// DuckDuckGo's HTML endpoint answers a bot challenge (HTTP 202, "Unfortunately,
+/// bots use DuckDuckGo too") once an IP makes more than a few requests, and
+/// keeps answering it for five minutes and more (measured through a proxy exit,
+/// 2026-12). A request sent in that window cannot succeed, so the endpoint is
+/// skipped for a shorter cool-down and then tried again. The Instant Answer API
+/// is a separate endpoint that kept answering during such a block; it is still
+/// queried first.
+const DDG_HTML_COOLDOWN_MS: u64 = 60 * 1000;
+/// The frontend matches on "rate-limited" and then skips its own retry of the call.
+const DDG_HTML_RATE_LIMITED: &str =
+    "DuckDuckGo rate-limited: the HTML search endpoint is showing this IP a bot challenge";
+
+/// Remembers when DuckDuckGo's HTML endpoint may be tried again.
+#[derive(Default)]
+struct DdgHtmlCircuit {
+    blocked_until_ms: u64,
+}
+
+impl DdgHtmlCircuit {
+    fn is_open(&self, now_ms: u64) -> bool {
+        now_ms < self.blocked_until_ms
+    }
+
+    fn trip(&mut self, now_ms: u64) {
+        self.blocked_until_ms = now_ms.saturating_add(DDG_HTML_COOLDOWN_MS);
+    }
+}
+
+fn lock_circuit(circuit: &Mutex<DdgHtmlCircuit>) -> std::sync::MutexGuard<'_, DdgHtmlCircuit> {
+    // A panic while holding the lock must not take the search endpoint down.
+    circuit.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The challenge page is served with 202; a blocked IP gets 403.
+fn is_bot_challenge(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::FORBIDDEN
+}
+
+#[derive(Debug)]
+struct DdgChallenge(u16);
+
+impl std::fmt::Display for DdgChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DuckDuckGo HTML bot challenge (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for DdgChallenge {}
+
+/// Both keyless DuckDuckGo endpoints. A struct so tests can point them at a
+/// local server. The Instant Answer URL is `ia` + query + `ia_tail`.
+struct DdgEndpoints {
+    ia: String,
+    ia_tail: String,
+    html: String,
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn duckduckgo_search(
+    client: &Client,
+    query: &str,
+    circuit: &Mutex<DdgHtmlCircuit>,
+) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+    duckduckgo_search_at(
+        client,
+        query,
+        &DdgEndpoints {
+            ia: "https://api.duckduckgo.com/?q=".to_string(),
+            ia_tail: "&format=json&no_html=1&skip_disambig=1".to_string(),
+            html: "https://html.duckduckgo.com/html/?q=".to_string(),
+        },
+        circuit,
+        unix_ms_now(),
+    )
+    .await
+}
+
+async fn duckduckgo_search_at(
+    client: &Client,
+    query: &str,
+    endpoints: &DdgEndpoints,
+    circuit: &Mutex<DdgHtmlCircuit>,
+    now_ms: u64,
+) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+    // Instant Answer first (it is the endpoint that is not rate-limited).
     let url = format!(
-        "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1",
-        urlencoding::encode(query)
+        "{}{}{}",
+        endpoints.ia,
+        urlencoding::encode(query),
+        endpoints.ia_tail
     );
-    let fut = client.get(&url)
-        .header("User-Agent", BROWSER_UA)
-        .send();
+    let fut = client.get(&url).header("User-Agent", BROWSER_UA).send();
     let resp = tokio::time::timeout(std::time::Duration::from_secs(8), fut)
         .await??
         .json::<Value>()
@@ -554,13 +795,38 @@ async fn duckduckgo_search(client: &Client, query: &str) -> Result<Vec<SearchRes
 
     let need_html = results.is_empty() || query.to_ascii_lowercase().contains("site:");
     if need_html {
-        if let Ok(mut extra) = duckduckgo_html_search(client, query).await {
-            let mut seen = std::collections::HashSet::<String>::new();
-            for r in results.iter() {
-                seen.insert(r.link.to_string());
+        // While the endpoint is blocking this IP the request is not sent at
+        // all: it would fail and only add to the traffic that caused the block.
+        let html_skipped = lock_circuit(circuit).is_open(now_ms);
+        let mut extra: Option<Vec<SearchResultItem>> = None;
+        if !html_skipped {
+            match duckduckgo_html_search_at(client, query, &endpoints.html).await {
+                Ok(items) => extra = Some(items),
+                Err(e) => {
+                    if e.is::<DdgChallenge>() {
+                        lock_circuit(circuit).trip(now_ms);
+                    }
+                    // Other failures are ignored as before: the Instant
+                    // Answer results stand on their own.
+                }
             }
-            extra.retain(|r| !r.link.is_empty() && !seen.contains(&r.link));
-            results.extend(extra);
+        }
+        match extra {
+            Some(mut items) => {
+                let mut seen = std::collections::HashSet::<String>::new();
+                for r in results.iter() {
+                    seen.insert(r.link.to_string());
+                }
+                items.retain(|r| !r.link.is_empty() && !seen.contains(&r.link));
+                results.extend(items);
+            }
+            None if results.is_empty() && lock_circuit(circuit).is_open(now_ms) => {
+                // Neither endpoint answered and the one that would have is
+                // skipped: say so. An empty list would be cached by
+                // `web_search` and keep this query empty after the block lifts.
+                return Err(DDG_HTML_RATE_LIMITED.into());
+            }
+            None => {}
         }
     }
 
@@ -625,11 +891,8 @@ pub(crate) fn parse_duckduckgo_response_body(body: &str) -> Vec<SearchResultItem
     results
 }
 
-async fn duckduckgo_html_search(client: &Client, query: &str) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
-    let url = format!(
-        "https://html.duckduckgo.com/html/?q={}",
-        urlencoding::encode(query)
-    );
+async fn duckduckgo_html_search_at(client: &Client, query: &str, base_url: &str) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
+    let url = format!("{}{}", base_url, urlencoding::encode(query));
     let fut = client.get(&url)
         .header("User-Agent", BROWSER_UA)
         .header("Accept-Language", "en-US,en;q=0.9")
@@ -638,12 +901,18 @@ async fn duckduckgo_html_search(client: &Client, query: &str) -> Result<Vec<Sear
         
     let resp = tokio::time::timeout(std::time::Duration::from_secs(10), fut).await??;
     let status = resp.status();
+    if is_bot_challenge(status) {
+        return Err(DdgChallenge(status.as_u16()).into());
+    }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("DuckDuckGo HTML Error ({}): {}", status, text).into());
+        // The body is a whole error page; a short excerpt is enough to tell
+        // failures apart in the I/O log.
+        let excerpt: String = text.chars().take(200).collect();
+        return Err(format!("DuckDuckGo HTML Error ({}): {}", status, excerpt).into());
     }
     let body = resp.text().await.unwrap_or_default();
-    
+
     Ok(parse_duckduckgo_response_body(&body))
 }
 
@@ -913,8 +1182,20 @@ where
 async fn web_search(query: String, config: SearchConfig, state: State<'_, AppState>) -> Result<String, String> {
     println!("Rust web_search called. Provider: {}, Type: {:?}", config.provider, config.search_type);
     
-    // Choose HTTP client
-    let local_client = client_with_proxy(config.proxy_url.clone(), config.use_system_proxy);
+    // Choose HTTP client. A client for the configured proxy is kept in the
+    // app state: one used to be built per request, so none of a search's
+    // requests could reuse the previous one's connection, and every request
+    // paid a fresh TCP + TLS handshake through the proxy.
+    let local_client = match proxy_config_key(config.proxy_url.as_deref(), config.use_system_proxy)
+    {
+        Some(key) => {
+            let mut cache = state.route_clients.write().await;
+            cached_or_insert(&mut cache, &key, || {
+                client_with_proxy(config.proxy_url.clone(), config.use_system_proxy)
+            })
+        }
+        None => None,
+    };
     let client = local_client.as_ref().unwrap_or(&state.proxy_client);
     let search_type = config.search_type.as_deref();
 
@@ -935,10 +1216,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
     let user = clean_opt(config.user.as_deref());
     let api_keys = split_search_keys(api_key);
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = unix_ms_now();
     let cache_key = format!(
         "p={};t={};cx={};u={};q={}",
         config.provider,
@@ -974,7 +1252,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                         }).await
                     }
                     // Not fully configured: fall through to the keyless engine.
-                    _ => duckduckgo_search(client, &query).await.map_err(|e| e.to_string()),
+                    _ => duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string()),
                 }
             }
         },
@@ -983,7 +1261,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                 if search_type == Some("image") {
                     Ok(Vec::new())
                 } else {
-                    duckduckgo_search(client, &query).await.map_err(|e| e.to_string())
+                    duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
                 }
             } else {
                 search_with_key_rotation(api_keys.clone(), |key| {
@@ -998,7 +1276,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
             }
             if let Some(user) = user {
                 if api_keys.is_empty() {
-                    duckduckgo_search(client, &query).await.map_err(|e| e.to_string())
+                    duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
                 } else {
                     let yandex_client = &state.direct_client;
                     search_with_key_rotation(api_keys.clone(), |key| {
@@ -1007,7 +1285,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                     }).await
                 }
             } else {
-                duckduckgo_search(client, &query).await.map_err(|e| e.to_string())
+                duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
             }
         },
         "deepseek" => {
@@ -1015,7 +1293,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                 // The Search API is text-only; poster lookups fall through.
                 Ok(Vec::new())
             } else if api_keys.is_empty() {
-                duckduckgo_search(client, &query).await.map_err(|e| e.to_string())
+                duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
             } else {
                 search_with_key_rotation(api_keys.clone(), |key| {
                     let q = query.as_str();
@@ -1023,7 +1301,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                 }).await
             }
         },
-        "duckduckgo" => duckduckgo_search(client, &query).await.map_err(|e| e.to_string()),
+        "duckduckgo" => duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string()),
         _ => Err("Unsupported search provider".into()),
     };
     let result: Result<Vec<SearchResultItem>, String> = result.map_err(|e| e.to_string());
@@ -1055,7 +1333,7 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
                 && !msg.contains("429")
                 && !msg.to_lowercase().contains("quota exceeded")
             {
-                if let Ok(items) = duckduckgo_search(client, &query).await {
+                if let Ok(items) = duckduckgo_search(client, &query, &state.ddg_html).await {
                     let payload = serde_json::to_string(&items).map_err(|e| e.to_string())?;
                     {
                         let mut guard = state.search_cache.write().await;
@@ -1151,8 +1429,10 @@ async fn test_omdb(api_key: String, state: State<'_, AppState>) -> Result<String
 
 #[command]
 async fn clear_search_cache(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.search_cache.write().await;
-    guard.clear();
+    state.search_cache.write().await.clear();
+    // An explicit "try again": probe the HTML endpoint on the next request
+    // instead of waiting out the cool-down.
+    lock_circuit(&state.ddg_html).blocked_until_ms = 0;
     Ok(())
 }
 
@@ -2381,7 +2661,13 @@ pub fn run() {
                 .build()
                 .unwrap_or_else(|_| Client::new());
             
-            app.manage(AppState { proxy_client, direct_client, search_cache: RwLock::new(HashMap::new()) });
+            app.manage(AppState {
+                proxy_client,
+                direct_client,
+                search_cache: RwLock::new(HashMap::new()),
+                route_clients: RwLock::new(HashMap::new()),
+                ddg_html: Mutex::new(DdgHtmlCircuit::default()),
+            });
 
             // Local MCP server for external AI agents; auto-starts when the
             // user enabled it in settings (persisted in collection.json).
