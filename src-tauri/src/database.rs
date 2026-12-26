@@ -450,6 +450,16 @@ impl Database {
 
     /// Whether a local cache file exists for the item id (existence check only,
     /// no bytes read).
+    pub fn remove_poster_file(&self, id: &str) -> Result<(), String> {
+        let id = sanitize_poster_id(id);
+        if id.is_empty() { return Err("INVALID_POSTER_ID".to_string()); }
+        let file = self.posters_dir().join(format!("{id}.img"));
+        if file.exists() {
+            std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn poster_file_exists(&self, id: &str) -> bool {
         let id = sanitize_poster_id(id);
         if id.is_empty() { return false; }

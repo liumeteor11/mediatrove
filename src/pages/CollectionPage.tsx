@@ -8,6 +8,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 import { checkUpdates, repairMediaItem, isPlaceholderPosterUrl } from '../services/aiService';
+import { replaceLocalPoster } from '../services/posterService';
 import { AddMediaModal } from '../components/AddMediaModal';
 import { save } from '@tauri-apps/plugin-dialog';
 import { useMediaQuery } from '../hooks/useMediaQuery';
@@ -279,7 +280,14 @@ export const CollectionPage: React.FC = () => {
                   try {
                       const updates = await repairMediaItem(item);
                       if (updates) {
+                          const newPoster = updates.posterUrl && updates.posterUrl !== item.posterUrl ? updates.posterUrl : undefined;
+                          if (newPoster) updates.posterLocalAt = undefined;
                           updateItem(item.id, updates);
+                          if (newPoster) {
+                              void replaceLocalPoster(item.id, newPoster)
+                                  .then(ok => { if (ok) updateItem(item.id, { posterLocalAt: Date.now() }); })
+                                  .catch(() => {});
+                          }
                           repairedCount++;
                       }
                   } catch (e) {
@@ -310,7 +318,7 @@ export const CollectionPage: React.FC = () => {
                   ...(update.totalEpisodes ? { totalEpisodes: update.totalEpisodes } : {}),
                   ...(update.seasons ? { seasons: update.seasons } : {}),
                   ...(update.tmdbId ? { tmdbId: update.tmdbId, tmdbMediaType: update.tmdbMediaType } : {}),
-                          ...(update.posterUrl ? { posterUrl: update.posterUrl, posterFailedAt: undefined } : {}),
+                          ...(update.posterUrl ? { posterUrl: update.posterUrl, posterFailedAt: undefined, posterLocalAt: undefined } : {}),
                   ...(update.episodeSource ? { episodeSource: update.episodeSource } : {}),
                   ...(update.updateConflict !== undefined ? { updateConflict: update.updateConflict } : {}),
                   lastCheckedAt: now,

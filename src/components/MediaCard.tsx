@@ -9,8 +9,9 @@ import { EditMediaModal } from './EditMediaModal';
 import { useTranslation } from 'react-i18next';
 import ReactMarkdown from 'react-markdown';
 import { toast } from 'react-toastify';
-import { checkUpdates, repairMediaItem, FALLBACK_POSTER, isPlaceholderPosterUrl, isUpdateCheckBusy, withTimeout } from '../services/aiService';
-import { getLocalPoster, cachePoster, resolvePosterRetry } from '../services/posterService';
+import { checkUpdates, repairMediaItem, FALLBACK_POSTER, isPlaceholderPosterUrl, isUpdateCheckBusy, withTimeout, checkPosterUsable } from '../services/aiService';
+import { getLocalPoster, cachePoster, resolvePosterRetry, replaceLocalPoster } from '../services/posterService';
+import { parseSeasonSuffix } from '../services/seasonSuffix';
 
 // Episode-grid helpers. The app's progress convention is "the last number in
 // the string is the episode counter" for flat progress ("E30", "第 680 话"),
@@ -203,7 +204,11 @@ export const MediaCard: React.FC<MediaCardProps> = ({
         setImgSrc(normalizeImgSrc(item.customPosterUrl) || fallbackPoster);
         return;
       }
-      const local = await getLocalPoster(item.id);
+      // A local cache file may belong to an old/broken poster URL. Trust it
+      // only when posterLocalAt marks it as freshly cached; after a repair
+      // replaces posterUrl, posterLocalAt is cleared and the new remote URL
+      // is shown immediately while the new file is cached in the background.
+      const local = item.posterLocalAt ? await getLocalPoster(item.id) : null;
       if (cancelled) return;
       if (local) {
         setImgSrc(local);
@@ -248,7 +253,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
                   setImgSrc(uri);
                   setImgFailed(false);
                   setImgLoading(false);
-                  if (item.posterFailedAt) updateItem(item.id, { posterFailedAt: undefined });
+                  updateItem(item.id, { posterFailedAt: undefined, posterLocalAt: Date.now() });
                   return;
               }
           }
@@ -260,7 +265,11 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           setImgSrc(uri || alt);
           setImgFailed(false);
           setImgLoading(false);
-          updateItem(item.id, { posterUrl: alt, posterFailedAt: undefined });
+          updateItem(item.id, {
+              posterUrl: alt,
+              posterFailedAt: undefined,
+              ...(uri ? { posterLocalAt: Date.now() } : { posterLocalAt: undefined })
+          });
           return;
       }
       setImgSrc(FALLBACK_POSTER);
@@ -436,9 +445,24 @@ export const MediaCard: React.FC<MediaCardProps> = ({
       try {
           const now = Date.now();
 
-          const isPosterMissing = isPlaceholderPosterUrl(item.posterUrl) || !!item.posterFailedAt;
+          // Validate the current poster too: a black/blank frame can load
+          // "successfully" without raising onError, so the stored poster is
+          // treated as missing and the repair path is triggered.
+          let currentPosterOk = false;
+          if (item.customPosterUrl) {
+              currentPosterOk = true;
+          } else if (item.posterUrl && !isPlaceholderPosterUrl(item.posterUrl)) {
+              currentPosterOk = await checkPosterUsable(item.posterUrl);
+          }
+          const isPosterMissing = !currentPosterOk || !!item.posterFailedAt;
+          // Season-titled TV items need refresh even when the poster loads,
+          // to switch a show-level poster to the season-specific artwork.
+          const needsSeasonPoster = item.type === MediaType.TV_SERIES
+              && parseSeasonSuffix(item.title).season != null
+              && !item.customPosterUrl;
           const isInfoMissing =
               isPosterMissing ||
+              needsSeasonPoster ||
               isUnknownText(item.releaseDate) ||
               isUnknownText(item.directorOrAuthor) ||
               isUnknownText(item.description) ||
@@ -447,39 +471,68 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           let repaired = false;
           let updated = false;
           let timedOut = false;
+          // Keep a working copy so the update check sees the metadata (tmdbId,
+          // season poster, etc.) that the repair step just resolved — it used
+          // to run against the stale item and repeat the same lookups.
+          let working: MediaItem = { ...item };
+          if (!currentPosterOk && working.posterUrl && !working.customPosterUrl) {
+              working.posterFailedAt = working.posterFailedAt || Date.now();
+              updateItem(item.id, { posterFailedAt: working.posterFailedAt });
+          }
 
           if (isInfoMissing) {
               // Repair is search + AI and can stall; cap the wait so the
               // button recovers instead of spinning for the backend's full
               // timeout window. A capped-out repair is simply skipped.
-              const patch = await withTimeout(repairMediaItem(item), REFRESH_WAIT_MS, null);
+              const patch = await withTimeout(repairMediaItem(working), REFRESH_WAIT_MS, null);
               if (patch) {
-                  updateItem(item.id, patch);
-                  repaired = true;
+                  // Never write a placeholder/all-black/blank poster from the
+                  // repair path; repairMediaItem validates, this is a final
+                  // guard for stale cached choices.
+                  if (patch.posterUrl && !(await checkPosterUsable(patch.posterUrl))) {
+                      delete (patch as Partial<MediaItem>).posterUrl;
+                  }
+                  if (Object.keys(patch).length > 0) {
+                      const newPoster = patch.posterUrl && patch.posterUrl !== item.posterUrl ? patch.posterUrl : undefined;
+                      if (newPoster) (patch as Partial<MediaItem>).posterLocalAt = undefined;
+                      updateItem(item.id, patch);
+                      working = { ...working, ...patch };
+                      if (newPoster) {
+                          void replaceLocalPoster(item.id, newPoster)
+                              .then(ok => { if (ok) updateItem(item.id, { posterLocalAt: Date.now() }); })
+                              .catch(() => {});
+                      }
+                      repaired = true;
+                  }
               }
           }
 
           const isEpisodic =
-              item.type === MediaType.TV_SERIES ||
-              item.type === MediaType.COMIC ||
-              item.type === MediaType.BOOK ||
-              item.type === MediaType.SHORT_DRAMA;
+              working.type === MediaType.TV_SERIES ||
+              working.type === MediaType.COMIC ||
+              working.type === MediaType.BOOK ||
+              working.type === MediaType.SHORT_DRAMA;
 
           // Always check updates for episodic content on manual refresh, or if ongoing
-          const shouldCheckUpdates = item.isOngoing || isEpisodic;
+          const shouldCheckUpdates = working.isOngoing || isEpisodic;
 
           if (shouldCheckUpdates) {
-              const updates = await withTimeout(checkUpdates([item]), REFRESH_WAIT_MS, null);
+              const updates = await withTimeout(checkUpdates([working]), REFRESH_WAIT_MS, null);
               if (updates === null) {
                   // The check itself keeps running in the background (the
                   // singleton lock releases when it finishes); the button just
                   // stops pretending the wait is bounded.
                   timedOut = true;
               } else {
-                  const update = updates.find(u => u.id === item.id);
+                  const update = updates.find(u => u.id === working.id);
                   if (update) {
-                      const changed = update.latestUpdateInfo !== item.latestUpdateInfo;
-                      updateItem(item.id, {
+                      const changed = update.latestUpdateInfo !== working.latestUpdateInfo;
+                      let usableUpdatePoster: string | undefined;
+                      if (update.posterUrl && !isPlaceholderPosterUrl(update.posterUrl)
+                          && await checkPosterUsable(update.posterUrl)) {
+                          usableUpdatePoster = update.posterUrl;
+                      }
+                      const updatePatch: Partial<MediaItem> = {
                           latestUpdateInfo: update.latestUpdateInfo,
                           ...(update.episodeSource ? { episodeSource: update.episodeSource } : {}),
                           ...(update.updateConflict !== undefined ? { updateConflict: update.updateConflict } : {}),
@@ -487,17 +540,46 @@ export const MediaCard: React.FC<MediaCardProps> = ({
                           ...(update.totalEpisodes ? { totalEpisodes: update.totalEpisodes } : {}),
                           ...(update.seasons ? { seasons: update.seasons } : {}),
                           ...(update.tmdbId ? { tmdbId: update.tmdbId, tmdbMediaType: update.tmdbMediaType } : {}),
-                          ...(update.posterUrl ? { posterUrl: update.posterUrl, posterFailedAt: undefined } : {}),
+                          ...(usableUpdatePoster ? { posterUrl: usableUpdatePoster, posterFailedAt: undefined } : {}),
                           lastCheckedAt: now,
-                          hasNewUpdate: changed ? true : item.hasNewUpdate
-                      });
+                          hasNewUpdate: changed ? true : working.hasNewUpdate
+                      };
+                      const posterChanged = !!usableUpdatePoster && usableUpdatePoster !== working.posterUrl;
+                      if (posterChanged) updatePatch.posterLocalAt = undefined;
+                      updateItem(working.id, updatePatch);
+                      working = { ...working, ...updatePatch };
+                      if (usableUpdatePoster && posterChanged) {
+                          void replaceLocalPoster(working.id, usableUpdatePoster)
+                              .then(ok => { if (ok) updateItem(working.id, { posterLocalAt: Date.now() }); })
+                              .catch(() => {});
+                      }
                       // New content floats the work to the front (not a pin).
                       if (changed && update.isOngoing) {
-                          bumpToFront(item.id);
+                          bumpToFront(working.id);
                       }
                       updated = true;
                   } else {
-                      updateItem(item.id, { lastCheckedAt: now });
+                      updateItem(working.id, { lastCheckedAt: now });
+                      working = { ...working, lastCheckedAt: now };
+                  }
+
+                  // The update may have just supplied the tmdbId (or a fresh
+                  // season link) while the poster is still missing/black —
+                  // run one final metadata/poster repair on the updated item.
+                  if ((isPlaceholderPosterUrl(working.posterUrl) || !!working.posterFailedAt)
+                      && !working.customPosterUrl && working.tmdbId) {
+                      const fix = await withTimeout(repairMediaItem(working), 15000, null);
+                      if (fix?.posterUrl && !isPlaceholderPosterUrl(fix.posterUrl)
+                          && await checkPosterUsable(fix.posterUrl)) {
+                          if (fix.posterUrl !== working.posterUrl) fix.posterLocalAt = undefined;
+                          updateItem(working.id, fix);
+                          if (fix.posterUrl !== working.posterUrl) {
+                              void replaceLocalPoster(working.id, fix.posterUrl)
+                                  .then(ok => { if (ok) updateItem(working.id, { posterLocalAt: Date.now() }); })
+                                  .catch(() => {});
+                          }
+                          repaired = true;
+                      }
                   }
               }
           }

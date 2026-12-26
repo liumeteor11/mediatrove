@@ -260,6 +260,9 @@ export const isPlaceholderPosterUrl = (value?: string): boolean => {
   if (lower.includes('placehold.co') || lower.includes('no+image') || lower.includes('image+error')) return true;
   if (lower.includes('mediatrove-placeholder')) return true;
   if (lower.includes('i.ebayimg.com/') || lower.includes('ebayimg.com')) return true;
+  for (const host of ['via.placeholder.com', 'placeholder.com', 'placehold.it', 'dummyimage.com', 'placeimg.com', 'lorempixel.com', 'fakeimg.pl', 'dummyimg.com']) {
+    if (lower.includes(host)) return true;
+  }
   return false;
 };
 
@@ -368,25 +371,71 @@ const setPreferredPoster = (key: string, url: string) => {
 };
 
 const checkImage = async (url: string): Promise<boolean> => {
-    if (!url) return false;
-    return new Promise((resolve) => {
+    if (!url || isPlaceholderPosterUrl(url)) return false;
+    const loaded = await new Promise<{ ok: boolean; w: number; h: number }>((resolve) => {
         const img = new Image();
         let timer: any = null;
         img.onload = () => {
             if (timer) clearTimeout(timer);
-            resolve(true);
+            resolve({ ok: true, w: img.naturalWidth || 0, h: img.naturalHeight || 0 });
         };
         img.onerror = () => {
             if (timer) clearTimeout(timer);
-            resolve(false);
+            resolve({ ok: false, w: 0, h: 0 });
         };
         timer = setTimeout(() => {
             img.src = "";
-            resolve(false);
+            resolve({ ok: false, w: 0, h: 0 });
         }, 5000);
         img.src = url;
     });
+    if (!loaded.ok || loaded.w < 60 || loaded.h < 60) return false;
+    // Some CDNs answer broken requests with a tiny pixel / all-black or
+    // uniform frame. Probe a CORS copy; hosts that do not allow canvas readback
+    // are treated as usable rather than falsely rejected.
+    const looksBlank = await new Promise<boolean>((resolve) => {
+        try {
+            const probe = new Image();
+            probe.crossOrigin = 'anonymous';
+            let settled = false;
+            const done = (v: boolean) => { if (settled) return; settled = true; resolve(v); };
+            const timer = setTimeout(() => done(false), 4000);
+            probe.onload = () => {
+                clearTimeout(timer);
+                try {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 16;
+                    canvas.height = 16;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) return done(false);
+                    ctx.drawImage(probe, 0, 0, 16, 16);
+                    const { data } = ctx.getImageData(0, 0, 16, 16);
+                    let sum = 0;
+                    let sumSq = 0;
+                    const n = data.length / 4;
+                    for (let i = 0; i < data.length; i += 4) {
+                        const lum = (data[i] + data[i + 1] + data[i + 2]) / 3;
+                        sum += lum;
+                        sumSq += lum * lum;
+                    }
+                    const avg = sum / n;
+                    const variance = Math.max(0, sumSq / n - avg * avg);
+                    if (avg < 6) return done(true); // pure black
+                    if (variance < 2 && (avg < 18 || avg > 240)) return done(true); // uniform frame
+                    done(false);
+                } catch {
+                    done(false);
+                }
+            };
+            probe.onerror = () => { clearTimeout(timer); done(false); };
+            probe.src = url;
+        } catch {
+            resolve(false);
+        }
+    });
+    return !looksBlank;
 };
+export const checkPosterUsable = checkImage;
 
 const fetchPosterFromOMDB = async (title: string, year: string): Promise<string | undefined> => {
   const s = useAIStore.getState();
@@ -531,6 +580,209 @@ export const sanitizeSearchQuery = (raw: string): string => {
         q = (sp > 40 ? cut.slice(0, sp) : cut).trim();
     }
     return q;
+};
+
+// Shared TMDB title/season helpers used by the main search stage, the
+// query-rewrite second round, AI result resolution and card repair.
+const normalizeTmdbTitleKey = (v: any): string =>
+    String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+interface TmdbQualifierHints {
+    languages?: string[];
+    countries?: string[];
+}
+
+const tmdbMatchesQualifier = (it: any, qualifier?: TmdbQualifierHints): boolean => {
+    const langs = new Set((qualifier?.languages || []).map(x => String(x).toLowerCase()));
+    const countries = new Set((qualifier?.countries || []).map(x => String(x).toUpperCase()));
+    if (langs.size === 0 && countries.size === 0) return true;
+    const itLang = String(it?.original_language || '').toLowerCase();
+    const itCountries = Array.isArray(it?.origin_country)
+        ? it.origin_country.map((c: any) => String(c).toUpperCase())
+        : [];
+    // TMDB returned no region metadata — do not reject the candidate on it.
+    if (!itLang && itCountries.length === 0) return true;
+    const langMatch = langs.size > 0 && !!itLang && langs.has(itLang);
+    const countryMatch = countries.size > 0 && itCountries.some(c => countries.has(c));
+    return langMatch || countryMatch;
+};
+
+const findMatchingTmdbTvShow = (candidates: any[], base: string, qualifier?: TmdbQualifierHints): any | undefined => {
+    const bn = normalizeTmdbTitleKey(base);
+    if (!bn || !Array.isArray(candidates)) return undefined;
+    const nameMatches = (it: any) => typeof it?.id === 'number'
+        && [it?.name, it?.title, it?.original_name, it?.original_title].some((v: any) => normalizeTmdbTitleKey(v) === bn);
+    const containsMatch = (it: any) => typeof it?.id === 'number'
+        && [it?.name, it?.title].some((v: any) => {
+            const n = normalizeTmdbTitleKey(v);
+            return !!n && (n.includes(bn) || bn.includes(n));
+        });
+    const exacts = candidates.filter(nameMatches);
+    const contains = candidates.filter(containsMatch);
+    const hasQualifier = !!qualifier && ((qualifier.languages?.length || 0) > 0 || (qualifier.countries?.length || 0) > 0);
+    if (hasQualifier) {
+        const qExacts = exacts.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+        if (qExacts.length > 0) return qExacts[0];
+        const qContains = contains.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+        if (qContains.length > 0) return qContains[0];
+        // Do not silently fall back to a different region when TMDB does
+        // expose region metadata on the candidates ("signal Japanese 2"
+        // must not resolve to the Korean Signal).
+        const hasRegionMeta = candidates.some((c: any) => c?.original_language
+            || (Array.isArray(c?.origin_country) && c.origin_country.length > 0));
+        if (hasRegionMeta && exacts.length > 0) return undefined;
+        return contains[0];
+    }
+    return exacts[0] || contains[0];
+};
+
+const buildTmdbSeasonCard = (show: any, sd: any, season: number, base: string): any | null => {
+    if (!show || !sd) return null;
+    const hasData = !!(sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number');
+    if (!hasData) return null;
+    const showName = show.name || show.title || base;
+    const seasonName = sd.name || `${showName} Season ${season}`;
+    return {
+        id: show.id,
+        name: seasonName,
+        title: seasonName,
+        original_name: show.original_name,
+        overview: sd.overview || show.overview || '',
+        poster_path: sd.poster_path || show.poster_path || null,
+        backdrop_path: show.backdrop_path || null,
+        first_air_date: sd.air_date || show.first_air_date || '',
+        media_type: 'tv',
+        genre_ids: show.genre_ids || [],
+        vote_average: show.vote_average || 0,
+    };
+};
+
+const buildTmdbSeasonCardFromCandidates = async (
+    candidates: any[],
+    base: string,
+    season: number,
+    lang: string,
+    qualifier?: TmdbQualifierHints
+): Promise<any | null> => {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    const bn = normalizeTmdbTitleKey(base);
+    if (!bn) return null;
+    const exacts = candidates.filter((c: any) => typeof c?.id === 'number'
+        && [c?.name, c?.title, c?.original_name, c?.original_title].some((v: any) => normalizeTmdbTitleKey(v) === bn));
+    const contains = candidates.filter((c: any) => typeof c?.id === 'number'
+        && [c?.name, c?.title].some((v: any) => {
+            const n = normalizeTmdbTitleKey(v);
+            return !!n && (n.includes(bn) || bn.includes(n));
+        }));
+    const qualifierActive = !!qualifier && ((qualifier.languages?.length || 0) > 0 || (qualifier.countries?.length || 0) > 0);
+    let pool: any[] = [];
+    if (qualifierActive) {
+        const qExacts = exacts.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+        const qContains = contains.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+        pool = [...qExacts, ...qContains];
+        if (pool.length === 0) {
+            const hasRegionMeta = candidates.some((c: any) => c?.original_language
+                || (Array.isArray(c?.origin_country) && c.origin_country.length > 0));
+            if (!hasRegionMeta) pool = [...exacts, ...contains];
+        }
+    } else {
+        pool = [...exacts, ...contains];
+    }
+    const seen = new Set<number>();
+    for (const show of pool.slice(0, 6)) {
+        if (!show || typeof show.id !== 'number' || seen.has(show.id)) continue;
+        seen.add(show.id);
+        const sd = await getTMDBSeasonDetails(show.id, season, lang).catch(() => null);
+        const card = buildTmdbSeasonCard(show, sd, season, base);
+        if (card) return card;
+    }
+    return null;
+};
+
+const resolveTmdbSeasonCardForQuery = async (
+    base: string,
+    season: number,
+    lang: string,
+    qualifier?: TmdbQualifierHints
+): Promise<any | null> => {
+    const baseTv = await searchTMDB(base, 'tv', lang);
+    return await buildTmdbSeasonCardFromCandidates(baseTv, base, season, lang, qualifier);
+};
+
+// Resolve an AI-suggested TV/movie item to its canonical TMDB entity (and
+// season, when the title names one) so cards get real posters and update
+// checks stop falling back to unresolvable decorated display titles.
+const resolveSearchItemTMDB = async (it: MediaItem, qualifier?: TmdbQualifierHints): Promise<void> => {
+    if (!it || it.tmdbId || (it.type !== MediaType.TV_SERIES && it.type !== MediaType.MOVIE)) return;
+    if (!it.title) return;
+    const lang = tmdbLanguageFromQuery(it.title);
+    const targetYear = parseInt(String(it.releaseDate || '').slice(0, 4), 10);
+    if (it.type === MediaType.TV_SERIES) {
+        const nq = normalizeSearchQuery(it.title, MediaType.TV_SERIES);
+        const base = nq.base || parseSeasonSuffix(it.title).base || it.title;
+        const season = nq.season ?? parseSeasonSuffix(it.title).season;
+        const candidates = await searchTMDB(base, 'tv', lang).catch(() => [] as any[]);
+        if (!Array.isArray(candidates) || candidates.length === 0) return;
+        const bn = normalizeTmdbTitleKey(base);
+        const exactsAll = candidates.filter((c: any) => typeof c?.id === 'number'
+            && [c.name, c.title, c.original_name, c.original_title].some((v: any) => normalizeTmdbTitleKey(v) === bn));
+        const exacts = exactsAll.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+        if (season != null) {
+            for (const show of (exacts.length > 0 ? exacts : (exactsAll.length > 0 && qualifier ? [] : candidates.slice(0, 3)))) {
+                const sd = await getTMDBSeasonDetails(show.id, season, lang).catch(() => null);
+                if (!sd) continue;
+                const hasData = !!(sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number');
+                if (!hasData) continue;
+                const sy = parseInt(String(sd.air_date || '').slice(0, 4), 10);
+                if (!isNaN(targetYear) && !isNaN(sy) && Math.abs(sy - targetYear) > 1) continue;
+                it.tmdbId = show.id;
+                it.tmdbMediaType = 'tv';
+                const poster = getTMDBPosterUrl(sd.poster_path || show.poster_path) || undefined;
+                // A season item must carry the season's own artwork, not the
+                // show-level poster ("Signal" vs "Signal Part 2").
+                if (poster) it.posterUrl = poster;
+                if (sd.air_date && !it.releaseDate) it.releaseDate = sd.air_date;
+                if ((!it.description || it.description.trim().length < 40) && (sd.overview || show.overview)) {
+                    it.description = sd.overview || show.overview;
+                }
+                return;
+            }
+        }
+        const pool = exacts.length > 0 ? exacts : candidates.filter((c: any) => typeof c?.id === 'number');
+        const show = (!isNaN(targetYear) ? pool.find((c: any) => {
+            const cy = parseInt(String(c.first_air_date || c.release_date || '').slice(0, 4), 10);
+            return !isNaN(cy) && Math.abs(cy - targetYear) <= 1;
+        }) : undefined) || (exacts.length === 1 ? exacts[0] : undefined);
+        if (show) {
+            it.tmdbId = show.id;
+            it.tmdbMediaType = 'tv';
+            const poster = getTMDBPosterUrl(show.poster_path) || undefined;
+            if (poster && (!it.posterUrl || isPlaceholderPosterUrl(it.posterUrl))) it.posterUrl = poster;
+        }
+        return;
+    }
+    // Movie
+    const base = normalizeSearchQuery(it.title, MediaType.MOVIE).base || it.title;
+    const candidates = await searchTMDB(base, 'movie', lang).catch(() => [] as any[]);
+    if (!Array.isArray(candidates) || candidates.length === 0) return;
+    const itn = normalizeTmdbTitleKey(it.title);
+    const bn = normalizeTmdbTitleKey(base);
+    const exacts = candidates.filter((c: any) => typeof c?.id === 'number'
+        && [c.title, c.original_title].some((v: any) => {
+            const n = normalizeTmdbTitleKey(v);
+            return !!n && (n === itn || n === bn);
+        }));
+    const pool = exacts.length > 0 ? exacts : candidates;
+    const best = (!isNaN(targetYear) ? pool.find((c: any) => {
+        const cy = parseInt(String(c.release_date || '').slice(0, 4), 10);
+        return !isNaN(cy) && Math.abs(cy - targetYear) <= 1;
+    }) : undefined) || exacts[0];
+    if (best) {
+        it.tmdbId = best.id;
+        it.tmdbMediaType = 'movie';
+        const poster = getTMDBPosterUrl(best.poster_path) || undefined;
+        if (poster && (!it.posterUrl || isPlaceholderPosterUrl(it.posterUrl))) it.posterUrl = poster;
+    }
 };
 
 // Edit distance over normalized titles, used to require a high-confidence
@@ -2846,9 +3098,9 @@ export const searchMedia = async (
   // never reached the API and season-title queries returned AI-only guesses.
   // v6: All-tab results keep same-title works of different types separate
   // (novel vs TV adaptation) and apply type-diverse top-12 selection.
-  // v7: category/type words and complete-edition modifiers are stripped from
-  // structured queries; All results use type-hint tie-breaking and series expansion.
-  const cacheKey = `media_tracker_search_v7_${langKey}_${type || 'All'}_${q.toLowerCase()}`;
+  // v8: qualifier-aware season parsing, alias/bare-number season resolution,
+  // structured season cards skip AI, AI results resolve to TMDB ids/posters.
+  const cacheKey = `media_tracker_search_v8_${langKey}_${type || 'All'}_${q.toLowerCase()}`;
   const cacheTsKey = `${cacheKey}_ts`;
   const cacheStepT0 = performance.now();
   try {
@@ -2961,6 +3213,7 @@ export const searchMedia = async (
   // query. Its results lead the merge, and an alias hit counts as an exact
   // base match so the AI association round-trip is skipped on repeat searches.
   let learnedAliasTitle = '';
+  const structuredSeasonCardTitles: string[] = [];
 
   const [tmdbRes, bangumiRes, pluginRes] = await Promise.all([
     timed(
@@ -3013,38 +3266,13 @@ export const searchMedia = async (
           if (seasonInfo.season && seasonInfo.base && type !== MediaType.MOVIE) {
             const base = seasonInfo.base;
             const baseLang = tmdbLanguageFromQuery(base);
+            const qualifier = {
+              languages: normQuery.qualifierLanguages,
+              countries: normQuery.qualifierCountries,
+            };
             const baseTv = await searchTMDB(base, 'tv', baseLang);
-            const normalize = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-            const bn = normalize(base);
-            const show = (bn.length >= 2
-              ? baseTv.find((it: any) => typeof it?.id === 'number'
-                  && [it?.name, it?.title, it?.original_name, it?.original_title].some((v: string) => normalize(v) === bn))
-              : undefined) || baseTv.find((it: any) => typeof it?.id === 'number'
-                && [it?.name, it?.title].some((v: string) => {
-                    const n = normalize(v);
-                    return !!n && !!bn && (n.includes(bn) || bn.includes(n));
-                }));
-            let seasonCard: any = null;
-            if (show) {
-              const sd = await getTMDBSeasonDetails(show.id, seasonInfo.season, baseLang);
-              if (sd && (sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number')) {
-                const showName = show.name || show.title || base;
-                const seasonName = sd.name || `${showName} Season ${seasonInfo.season}`;
-                seasonCard = {
-                  id: show.id,
-                  name: seasonName,
-                  title: seasonName,
-                  original_name: show.original_name,
-                  overview: sd.overview || show.overview || '',
-                  poster_path: sd.poster_path || show.poster_path || null,
-                  backdrop_path: show.backdrop_path || null,
-                  first_air_date: sd.air_date || show.first_air_date || '',
-                  media_type: 'tv',
-                  genre_ids: show.genre_ids || [],
-                  vote_average: show.vote_average || 0,
-                };
-              }
-            }
+            const seasonCard = await buildTmdbSeasonCardFromCandidates(baseTv, base, seasonInfo.season, baseLang, qualifier);
+            if (seasonCard) structuredSeasonCardTitles.push(seasonCard.title || seasonCard.name);
             const merged: any[] = [];
             if (seasonCard) merged.push(seasonCard);
             merged.push(...directResults, ...baseTv);
@@ -3233,7 +3461,8 @@ export const searchMedia = async (
     const t = normalizeKey(title);
     if (!t || !qKey) return 0;
     if (t === qKey) return 100;
-    const qTokens = scoringQuery.toLowerCase().split(/[\s,，.。·:：]+/).map(normalizeKey).filter(w => w.length >= 2);
+    const qTokens = scoringQuery.toLowerCase().split(/[\s,，.。·:：]+/).map(normalizeKey)
+      .filter(w => w.length >= 2 || /^\d+$/.test(w));
     let tokenScore = 0;
     if (qTokens.length >= 2) {
       const hits = qTokens.filter(w => t.includes(w)).length;
@@ -3245,9 +3474,13 @@ export const searchMedia = async (
       const longer = t.length <= qKey.length ? qKey : t;
       // With a multi-token query, a short title matching only one part
       // ("三体" against "三体 死神永生") is not a strong containment match;
-      // let the all-token match ("三体Ⅲ：死神永生") win.
+      // let the all-token match ("三体Ⅲ：死神永生") win. Numeric sequel
+      // tokens ("signal 2") must also be present or a shorter "Signal"
+      // would outrank "The Second Signal (Signal: Part 2)".
       const coverageOk = qTokens.length < 2 || shorter.length / longer.length >= 0.5;
-      if (coverageOk) return Math.max(90, tokenScore);
+      const numericTokens = qTokens.filter(w => /^\d+$/.test(w));
+      const numericOk = numericTokens.every(n => t.includes(n));
+      if (coverageOk && numericOk) return Math.max(90, tokenScore);
     }
     return tokenScore;
   };
@@ -3281,7 +3514,7 @@ export const searchMedia = async (
           .map((it, idx) => ({ it, rel: relevanceScore(it.title), rate: ratingNum(it.rating), idx }))
           .sort((a, b) => b.rel - a.rel || b.rate - a.rate || a.idx - b.idx)
           .map(x => x.it);
-      try { onPartial(rankedBase); } catch {}
+      try { onPartial(rankedBase.slice(0, 12)); } catch {}
   }
   const seasonWordingRe = /第\s*[0-9一二三四五六七八九十]+\s*[季部]|最新一?[季集]|季播|番剧|分季/;
   const seasonEnglishRe = /\bseason\s*\d+\b|\bseason\s+(?:one|two|three|four|five|six|seven|eight|nine|ten)\b|\bnew season\b|\bs\d{1,2}\s?[eE]\d{1,2}\b|\b(?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+season\b|\blatest (?:episode|season)\b/i;
@@ -3307,6 +3540,9 @@ export const searchMedia = async (
   );
   const shouldUseAI = isSeriesTarget || (!hasExactBaseMatch && !(baseScores.filter(s => s >= 90).length >= 4));
   let aiNeeded = shouldUseAI || (needsSeriesExpansion && !!useAIStore.getState().getDecryptedApiKey());
+  // A TMDB season card already resolves an explicit season query (title,
+  // premiere date, season poster); skip the slow AI/web round in that case.
+  if (structuredSeasonCardTitles.length > 0) aiNeeded = false;
 
   // AI query rewrite for "hard" queries: when the AI is about to be consulted
   // anyway and the structured sources found nothing title-relevant (acronyms,
@@ -3395,11 +3631,26 @@ export const searchMedia = async (
       const t = (type === MediaType.MOVIE) ? 'movie' : (type === MediaType.TV_SERIES) ? 'tv' : 'multi';
       const bangumiAllowed = enableBangumi && (!type || type === 'All' || bangumiSubjectType !== undefined);
       const enabledPluginsForRewrite = usePluginStore.getState().getEnabledPlugins();
+      const rewriteQualifier = {
+        languages: normQuery.qualifierLanguages,
+        countries: normQuery.qualifierCountries,
+      };
+      const searchTmdbRewriteTerm = async (term: string): Promise<any[]> => {
+        if (!tmdbAllowed) return [];
+        const lang = tmdbLanguageFromQuery(term);
+        const direct = await searchTMDB(term, t as any, lang).catch(() => [] as any[]);
+        if (t !== 'movie') {
+          const si = parseSeasonSuffix(term);
+          if (si.season && si.base) {
+            const card = await resolveTmdbSeasonCardForQuery(si.base, si.season, lang, rewriteQualifier).catch(() => null);
+            if (card) return [card, ...direct];
+          }
+        }
+        return direct;
+      };
       const termResults = await Promise.all(rewriteTerms.map(async (term) => {
         const [tmdbTerm, bangumiTerm, pluginTerm] = await Promise.all([
-          tmdbAllowed
-            ? searchTMDB(term, t as any, tmdbLanguageFromQuery(term)).catch(() => [] as any[])
-            : Promise.resolve([] as any[]),
+          searchTmdbRewriteTerm(term),
           bangumiAllowed
             ? searchBangumi(term, bangumiSubjectType).catch(() => [] as any[])
             : Promise.resolve([] as any[]),
@@ -3445,8 +3696,14 @@ export const searchMedia = async (
     // candidate) AND a structured source strictly confirmed it — trusting a
     // multi-candidate or partial guess would turn one wrong guess into the
     // only answer. Explicit season queries never reach this block anyway.
+    const rewriteCoversQueryDigits = (term: string): boolean => {
+      const digits = String(normQuery.coreQuery || q).match(/\d+/g) || [];
+      if (digits.length === 0) return true;
+      const tn = normalizeKey(term);
+      return digits.every(d => tn.includes(d));
+    };
     if (rewriteTerms.length === 1 && rewriteConfirmed.length > 0 && !explicitSeasonQuery
-        && type !== MediaType.SHORT_DRAMA) {
+        && type !== MediaType.SHORT_DRAMA && rewriteCoversQueryDigits(rewriteTerms[0])) {
       aiNeeded = false;
     }
     if (diagEnabled) addStep('查询改写', rewriteT0, String(useAIStore.getState().provider || 'ai'), { terms: rewriteTerms, validated: rewriteValidated, confirmed: rewriteConfirmed, aiNeeded });
@@ -3808,6 +4065,24 @@ export const searchMedia = async (
       }
   }
 
+  // AI display titles are often decorated ("Signal: Part 2 (The Second
+  // Signal)"); resolve them to canonical TMDB ids/posters before merge so
+  // cards get artwork and update checks stay authoritative.
+  if (aiItems.length > 0) {
+      const toResolve = aiItems
+          .filter(it => !it.tmdbId && (it.type === MediaType.TV_SERIES || it.type === MediaType.MOVIE))
+          .slice(0, 8);
+      if (toResolve.length > 0) {
+          const aiQualifier = {
+              languages: normQuery.qualifierLanguages,
+              countries: normQuery.qualifierCountries,
+          };
+          await Promise.all(toResolve.map(async (it) => {
+              try { await resolveSearchItemTMDB(it, aiQualifier); } catch {}
+          }));
+      }
+  }
+
   const norm = (v?: string) => String(v || '').trim();
   const isUnknownText = (v?: string) => {
       const s = norm(v);
@@ -3905,7 +4180,7 @@ export const searchMedia = async (
   // noise like the Portuguese "aos" films.
   // Order matters: the learned alias is human-confirmed, the rewrite terms
   // carry the model's own confidence ranking (most likely first).
-  const confirmedTitles = [...(learnedAliasTitle ? [learnedAliasTitle] : []), ...rewriteValidated];
+  const confirmedTitles = [...structuredSeasonCardTitles, ...(learnedAliasTitle ? [learnedAliasTitle] : []), ...rewriteValidated];
   // Equality, or the confirmed title makes up at least half of the result
   // title ("Marvel's Agents of S.H.I.E.L.D." for the term "Agents of
   // S.H.I.E.L.D."). Plain containment is not enough: the validated series
@@ -4451,9 +4726,11 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
           const attempts: string[] = [it.title, ...(cleaned !== it.title ? [cleaned] : []), ...(stripped && stripped !== cleaned ? [stripped] : [])];
           const itemTargets = itemTitleTargets(it.title);
           const attemptResolve = async (titleVariant: string): Promise<number | undefined> => {
+              const nq = normalizeSearchQuery(titleVariant, MediaType.TV_SERIES);
               const parsed = parseSeasonSuffix(titleVariant);
-              const base = parsed.base || titleVariant;
-              const season = parsed.season;
+              const base = nq.base || parsed.base || titleVariant;
+              const season = nq.season ?? parsed.season;
+              const qualifier = { languages: nq.qualifierLanguages, countries: nq.qualifierCountries };
               const candidates = await searchTMDB(base, 'tv', tmdbLanguageForItem(it));
               if (!candidates || candidates.length === 0) return undefined;
               // TMDB titles often carry a disambiguating year ("Ranma½ (2024)");
@@ -4470,8 +4747,11 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
                       .filter((v: any) => typeof v === 'string' && v.trim())
                       .map((v: string) => normTitle(stripYear(v)))
                       .filter(Boolean);
-              const exactCandidates = candidates.filter((c: any) => typeof c?.id === 'number' && candNames(c).some(n =>
+              const exactAll = candidates.filter((c: any) => typeof c?.id === 'number' && candNames(c).some(n =>
                   n === target || itemTargets.includes(n) || similarity(n, target) >= 0.9));
+              const qualifierActive = (qualifier.languages?.length || 0) > 0 || (qualifier.countries?.length || 0) > 0;
+              const exactQual = exactAll.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+              const exactCandidates = qualifierActive && exactQual.length > 0 ? exactQual : exactAll;
               if (exactCandidates.length === 0) return undefined;
               const year = (it.releaseDate || '').slice(0, 4);
               const itemYear = /^\d{4}$/.test(year) ? parseInt(year, 10) : null;
@@ -4817,8 +5097,15 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
     const isDescShort = !isUnknownText(currentDesc) && currentDesc.length < 50;
     const isDescMissing = isUnknownText(currentDesc) || isDescShort;
     const isCastMissing = !item.cast || item.cast.length === 0;
+    const titleSeasonNumber = item.type === MediaType.TV_SERIES
+        ? (normalizeSearchQuery(item.title, MediaType.TV_SERIES).season ?? parseSeasonSuffix(item.title).season)
+        : null;
+    // Season-titled TV items need the season poster even when a show-level
+    // poster is present: "Signal" and "Signal Part 2" have different artwork.
+    const needsSeasonPoster = item.type === MediaType.TV_SERIES
+        && titleSeasonNumber != null && !item.customPosterUrl;
 
-    if (!isPosterMissing && !isDateMissing && !isDirectorMissing && !isDescMissing && !isCastMissing) return null;
+    if (!isPosterMissing && !isDateMissing && !isDirectorMissing && !isDescMissing && !isCastMissing && !needsSeasonPoster) return null;
 
     let updates: Partial<MediaItem> = {};
 
@@ -4831,21 +5118,66 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
 
             let tmdbId = item.tmdbId;
             let tmdbMediaType: 'movie' | 'tv' = mapType;
+            let seasonDetailsForItem: any = null;
+            const itemLang = tmdbLanguageForItem(item);
+            const targetYear = parseInt(norm(item.releaseDate).slice(0, 4), 10);
 
-            if (!tmdbId) {
-                // TV: strip the season suffix (TMDB entries are show-level).
-                // Movie: keep sequel markers and strip edition noise instead.
-                const base = mapType === 'tv'
-                    ? parseSeasonSuffix(item.title).base
-                    : (normalizeSearchQuery(item.title, item.type).base || item.title);
-                const candidates = await searchTMDB(base, mapType, tmdbLanguageForItem(item));
-                const year = norm(item.releaseDate).slice(0, 4);
-                const best = (year && /^\d{4}$/.test(year))
-                    ? candidates.find(c => (c.release_date || c.first_air_date || '').startsWith(year))
-                    : candidates[0];
-                if (best && typeof best.id === 'number') {
-                    tmdbId = best.id;
-                    tmdbMediaType = best.media_type === 'tv' ? 'tv' : 'movie';
+            if (!tmdbId || needsSeasonPoster) {
+                if (mapType === 'tv') {
+                    const nq = normalizeSearchQuery(item.title, MediaType.TV_SERIES);
+                    const parsedSeason = parseSeasonSuffix(item.title);
+                    const base = nq.base || parsedSeason.base || item.title;
+                    const season = nq.season ?? parsedSeason.season;
+                    const qualifier = { languages: nq.qualifierLanguages, countries: nq.qualifierCountries };
+                    const candidates = await searchTMDB(base, 'tv', itemLang);
+                    const bn = normalizeTmdbTitleKey(base);
+                    const exactsAll = candidates.filter((c: any) => typeof c?.id === 'number'
+                        && [c.name, c.title, c.original_name, c.original_title].some((v: any) => normalizeTmdbTitleKey(v) === bn));
+                    const exacts = exactsAll.filter((c: any) => tmdbMatchesQualifier(c, qualifier));
+                    const qualifierActive = (qualifier.languages?.length || 0) > 0 || (qualifier.countries?.length || 0) > 0;
+                    let best: any = undefined;
+                    if (season != null) {
+                        const seasonPool = exacts.length > 0
+                            ? exacts
+                            : (qualifierActive && exactsAll.length > 0 ? [] : candidates.slice(0, 3));
+                        for (const cand of seasonPool) {
+                            const sd = await getTMDBSeasonDetails(cand.id, season, itemLang);
+                            if (!sd) continue;
+                            const hasData = !!(sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number');
+                            if (!hasData) continue;
+                            const sy = parseInt(String(sd.air_date || '').slice(0, 4), 10);
+                            if (!isNaN(targetYear) && !isNaN(sy) && Math.abs(sy - targetYear) > 1) continue;
+                            best = cand;
+                            seasonDetailsForItem = sd;
+                            break;
+                        }
+                    }
+                    if (!best) {
+                        const pool = exacts.length > 0 ? exacts : (qualifierActive && exactsAll.length > 0 ? [] : candidates);
+                        best = (!isNaN(targetYear) ? pool.find((c: any) => {
+                            const cy = parseInt(String(c.first_air_date || c.release_date || '').slice(0, 4), 10);
+                            return !isNaN(cy) && Math.abs(cy - targetYear) <= 1;
+                        }) : undefined) || (exacts.length === 1 ? exacts[0] : undefined);
+                    }
+                    if (best && typeof best.id === 'number') {
+                        tmdbId = best.id;
+                        tmdbMediaType = 'tv';
+                    }
+                } else {
+                    const base = normalizeSearchQuery(item.title, item.type).base || item.title;
+                    const candidates = await searchTMDB(base, 'movie', itemLang);
+                    const bn = normalizeTmdbTitleKey(base);
+                    const exacts = candidates.filter((c: any) => typeof c?.id === 'number'
+                        && [c.title, c.original_title].some((v: any) => normalizeTmdbTitleKey(v) === bn));
+                    const pool = exacts.length > 0 ? exacts : candidates;
+                    const best = (!isNaN(targetYear) ? pool.find((c: any) => {
+                        const cy = parseInt(String(c.release_date || '').slice(0, 4), 10);
+                        return !isNaN(cy) && Math.abs(cy - targetYear) <= 1;
+                    }) : undefined) || exacts[0];
+                    if (best && typeof best.id === 'number') {
+                        tmdbId = best.id;
+                        tmdbMediaType = 'movie';
+                    }
                 }
             }
 
@@ -4853,7 +5185,6 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
                 // Repair in the language the item was found in (contentLang),
                 // not the current UI language — a saved English item stays
                 // English through repairs.
-                const itemLang = tmdbLanguageForItem(item);
                 let details = await getTMDBDetails(tmdbId, tmdbMediaType, itemLang);
                 if (details && isUnknownText(details.overview)) {
                     const alt = await getTMDBDetails(tmdbId, tmdbMediaType, itemLang === 'zh-CN' ? 'en-US' : 'zh-CN');
@@ -4900,8 +5231,33 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
                         if (names.length > 0) updates.cast = names;
                     }
 
-                    const poster = getTMDBPosterUrl(details.poster_path) || undefined;
-                    if (poster && isPosterMissing) updates.posterUrl = poster;
+                    if (isPosterMissing || needsSeasonPoster) {
+                        const posterCandidates: string[] = [];
+                        if (tmdbMediaType === 'tv') {
+                            const seasonNumber = titleSeasonNumber ?? (() => {
+                                const nq = normalizeSearchQuery(item.title, MediaType.TV_SERIES);
+                                return nq.season ?? parseSeasonSuffix(item.title).season;
+                            })();
+                            let sd = seasonDetailsForItem;
+                            if (!sd && seasonNumber != null) {
+                                try { sd = await getTMDBSeasonDetails(tmdbId, seasonNumber, itemLang); } catch {}
+                            }
+                            const seasonPoster = getTMDBPosterUrl(sd?.poster_path || null) || undefined;
+                            if (seasonPoster) posterCandidates.push(seasonPoster);
+                        }
+                        if (isPosterMissing || !needsSeasonPoster) {
+                            const showPoster = getTMDBPosterUrl(details.poster_path) || undefined;
+                            if (showPoster) posterCandidates.push(showPoster);
+                        }
+                        for (const poster of posterCandidates) {
+                            if (await checkImage(poster)) {
+                                if (isPosterMissing || poster !== item.posterUrl) {
+                                    updates.posterUrl = poster;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         } catch {}
@@ -4914,7 +5270,7 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
     if (isPosterMissing && !updates.posterUrl) {
         const year = !isUnknownText(item.releaseDate) ? item.releaseDate.split('-')[0] : '';
         const { picked } = await fetchPosterFromSearch(item.title, year, item.type);
-        if (picked && !isPlaceholderPosterUrl(picked)) {
+        if (picked && !isPlaceholderPosterUrl(picked) && await checkImage(picked)) {
             updates.posterUrl = picked;
         }
     }
@@ -4938,7 +5294,8 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
                 if ((wantsFullDate ? !isFullDate(effective.releaseDate) : isUnknownText(effective.releaseDate)) && !isUnknownText(match.releaseDate)) {
                     updates.releaseDate = match.releaseDate;
                 }
-                if ((isPosterMissing && !updates.posterUrl) && match.posterUrl && !isPlaceholderPosterUrl(match.posterUrl)) {
+                if ((isPosterMissing && !updates.posterUrl) && match.posterUrl && !isPlaceholderPosterUrl(match.posterUrl)
+                    && await checkImage(match.posterUrl)) {
                     updates.posterUrl = match.posterUrl;
                 }
                 if (isUnknownText(effective.directorOrAuthor) && !isUnknownText(match.directorOrAuthor)) {

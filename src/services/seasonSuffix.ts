@@ -55,36 +55,53 @@ const splitInnerSeason = (prefix: string): { base: string; season: number | null
     return parsed.base ? parsed : { base: p, season: null };
 };
 
+const cleanSeasonBase = (base: string): string =>
+    String(base || '').trim().replace(/[\s:：\-–—,，]+$/, '').trim();
+
 export const parseSeasonSuffix = (title: string): { base: string; season: number | null } => {
     const t = String(title || '').trim();
+    // Trailing alias parentheses after a season marker:
+    // "Signal: Part 2 (The Second Signal)" -> parse "Signal: Part 2".
+    const alias = t.match(/^(.+?)\s*[（(][^（）()]{1,100}[)）]\s*$/);
+    if (alias && alias[1] && /(?:\bpart\b|\bseason\b|第\s*[零一二三四五六七八九十\d]+\s*[季部期])/i.test(alias[1])) {
+        const inner = parseSeasonSuffix(alias[1].trim());
+        if (inner.season != null && inner.base) return inner;
+    }
     let m = t.match(/^(.+?)[（(]([^（）()]*第[零一二三四五六七八九十\d]+[期季][^（）()]*)[)）]\s*$/);
     if (m && m[1]) {
         const base = m[1].trim();
         const inner = m[2].match(/第([零一二三四五六七八九十\d]+)[期季]/);
         const n = inner ? parseCjkNumber(inner[1]) : null;
-        if (base && n && n > 0) return { base, season: n };
+        if (base && n && n > 0) return { base: cleanSeasonBase(base), season: n };
     }
     m = t.match(/^(.+?)\s*[（(]?\s*第([零一二三四五六七八九十\d]+)[期季]\s*[)）]?\s*$/);
     if (m && m[1]) {
         const n = parseCjkNumber(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
+    }
+    // Trailing parenthetical alias that carries the season marker:
+    // "The Second Signal (Signal: Part 2)" -> parse the parenthetical.
+    const paren = t.match(/^(.+?)\s*[（(]([^（）()]{1,100})[)）]\s*$/);
+    if (paren && paren[2]) {
+        const inner = parseSeasonSuffix(paren[2].trim());
+        if (inner.season != null && inner.base) return inner;
     }
     // Episode-qualified season forms (must run before the standalone S2 /
     // Season 2 patterns; "Signal S2E7" and "Signal 第2季 第7集" keep season 2).
     m = t.match(/^(.+?)\s+s(\d{1,2})\s*[eE](\d{1,4})\s*$/i);
     if (m && m[1]) {
         const n = parseInt(m[2], 10);
-        if (n > 0) return { base: m[1].trim(), season: n };
+        if (n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s+season\s+([a-z]+|\d{1,2}|[零一二三四五六七八九十]+)\s+(?:episode|ep\.?)\s*\d{1,4}\s*$/i);
     if (m && m[1]) {
         const n = parseNumberToken(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s*第\s*([零一二三四五六七八九十\d]+)\s*[季期]\s*第\s*[零一二三四五六七八九十\d]+\s*[集话話]\s*$/);
     if (m && m[1]) {
         const n = parseCjkNumber(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     // "Signal Part 2" / "Signal Part Two" / "X Pt. 2" / "某剧 第2部":
     // TMDB names a season this way (Signal S2 is literally "Signal Part 2"),
@@ -92,32 +109,32 @@ export const parseSeasonSuffix = (title: string): { base: string; season: number
     m = t.match(/^(.+?)\s*[（(]?\s*(?:part|pt\.?)\s*([ivx]+|\d{1,3}(?:st|nd|rd|th)?|[a-z]+|[零一二三四五六七八九十]+)\s*[)）]?\s*$/i);
     if (m && m[1]) {
         const n = parseNumberToken(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s*第([零一二三四五六七八九十\d]+)(?:部|部分)\s*$/);
     if (m && m[1]) {
         const n = parseCjkNumber(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s+(?:season\s*)?s(\d{1,2})\s*$/i);
     if (m) {
         const n = parseInt(m[2], 10);
-        if (n > 0) return { base: m[1].trim(), season: n };
+        if (n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s+season\s+([a-z]+|\d{1,2}|[零一二三四五六七八九十]+)\s*$/i);
     if (m) {
         const n = parseNumberToken(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s+(\d{1,2}(?:st|nd|rd|th))\s+season\s*$/i);
     if (m) {
         const n = parseNumberToken(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     m = t.match(/^(.+?)\s+([a-z]+)\s+season\s*$/i);
     if (m) {
         const n = parseNumberToken(m[2]);
-        if (n && n > 0) return { base: m[1].trim(), season: n };
+        if (n && n > 0) return { base: cleanSeasonBase(m[1]), season: n };
     }
     // Episode / freshness qualifiers without a season number: strip them so
     // the remaining base title can be searched ("Signal S3E1" handled above,
@@ -147,6 +164,10 @@ export interface NormalizedSearchQuery {
     /** Alternative title forms to try when the literal/base lookup misses
      *  (e.g. "沙丘 第二部" -> "沙丘2"). */
     alternates?: string[];
+    /** Language/country constraints extracted from qualifier words
+     *  ("signal Korean 2" -> languages ["ko"], countries ["KR"]). */
+    qualifierLanguages?: string[];
+    qualifierCountries?: string[];
 }
 
 const extractTrailingYear = (input: string): { text: string; year: number | null } => {
@@ -282,6 +303,71 @@ const stripQueryModifiers = (input: string): { text: string; typeHint?: string; 
     return { text: kept.join(' ').trim(), typeHint, wantsComplete };
 };
 
+const QUALIFIER_HINTS: Record<string, { languages?: string[]; countries?: string[] }> = {
+    korean: { languages: ['ko'], countries: ['KR'] },
+    korea: { languages: ['ko'], countries: ['KR'] },
+    japanese: { languages: ['ja'], countries: ['JP'] },
+    japan: { languages: ['ja'], countries: ['JP'] },
+    chinese: { languages: ['zh'], countries: ['CN', 'TW', 'HK'] },
+    china: { languages: ['zh'], countries: ['CN', 'TW', 'HK'] },
+    american: { languages: ['en'], countries: ['US'] },
+    usa: { languages: ['en'], countries: ['US'] },
+    british: { languages: ['en'], countries: ['GB'] },
+    uk: { languages: ['en'], countries: ['GB'] },
+    thai: { languages: ['th'], countries: ['TH'] },
+    thailand: { languages: ['th'], countries: ['TH'] },
+    hongkong: { languages: ['zh', 'cn'], countries: ['HK'] },
+    taiwanese: { languages: ['zh'], countries: ['TW'] },
+    taiwan: { languages: ['zh'], countries: ['TW'] },
+    '韩剧': { languages: ['ko'], countries: ['KR'] },
+    '韩国': { languages: ['ko'], countries: ['KR'] },
+    '日剧': { languages: ['ja'], countries: ['JP'] },
+    '日本': { languages: ['ja'], countries: ['JP'] },
+    '美剧': { languages: ['en'], countries: ['US'] },
+    '美国': { languages: ['en'], countries: ['US'] },
+    '英剧': { languages: ['en'], countries: ['GB'] },
+    '英国': { languages: ['en'], countries: ['GB'] },
+    '泰剧': { languages: ['th'], countries: ['TH'] },
+    '泰国': { languages: ['th'], countries: ['TH'] },
+    '港剧': { languages: ['zh', 'cn'], countries: ['HK'] },
+    '台剧': { languages: ['zh'], countries: ['TW'] },
+    '国产': { languages: ['zh'], countries: ['CN'] },
+    '国产剧': { languages: ['zh'], countries: ['CN'] },
+    '中国大陆': { languages: ['zh'], countries: ['CN'] },
+    '内地': { languages: ['zh'], countries: ['CN'] },
+    tvn: { languages: ['ko'], countries: ['KR'] },
+    jtbc: { languages: ['ko'], countries: ['KR'] },
+    mbc: { languages: ['ko'], countries: ['KR'] },
+    sbs: { languages: ['ko'], countries: ['KR'] },
+    kbs: { languages: ['ko'], countries: ['KR'] },
+    ocn: { languages: ['ko'], countries: ['KR'] },
+};
+const QUERY_QUALIFIER_WORDS = new Set([
+    ...Object.keys(QUALIFIER_HINTS),
+    'netflix', 'hbo', 'disney+', 'hulu', 'viki', 'kocowa', 'wavve', 'tving',
+    'iqiyi', 'tencent', 'youku', 'mgtv',
+    '爱奇艺', '腾讯视频', '优酷', '芒果tv', '哔哩哔哩', 'b站',
+]);
+
+const extractQueryQualifiers = (input: string): { text: string; languages: string[]; countries: string[] } => {
+    const tokens = String(input || '').split(/\s+/).filter(Boolean);
+    if (tokens.length <= 1) return { text: input, languages: [], countries: [] };
+    const languages = new Set<string>();
+    const countries = new Set<string>();
+    const kept = tokens.filter(tok => {
+        const key = tok.toLowerCase().replace(/[,.，。]+$/g, '');
+        if (!QUERY_QUALIFIER_WORDS.has(key)) return true;
+        const hint = QUALIFIER_HINTS[key];
+        if (hint) {
+            (hint.languages || []).forEach(l => languages.add(l));
+            (hint.countries || []).forEach(c => countries.add(c));
+        }
+        return false;
+    });
+    const out = kept.join(' ').trim();
+    return { text: out || input, languages: Array.from(languages), countries: Array.from(countries) };
+};
+
 const movieSequelVariants = (base: string): string[] => {
     const out = new Set<string>();
     let m = base.match(/^(.+?)\s*第\s*([零一二三四五六七八九十\d]+)\s*部$/);
@@ -368,15 +454,37 @@ export const normalizeSearchQuery = (raw: string, type?: string): NormalizedSear
     // edition words so "三体 小说 完整版" reaches structured sources as "三体"
     // and "三体 小说 死神永生" as "三体 死神永生". coreQuery keeps season
     // wording ("signal part 2") so exact-match scoring is unaffected.
-    const coreQuery = text.trim() || original;
-    let tvText = clean(text);
-    let coreForScore = tvText.trim() || coreQuery;
+    let tvText = clean(text) || original;
+    // Region/language/platform qualifiers ("signal Korean part 2", "韩剧 x 第二季")
+    // sit between the title and the season marker; strip them only when the
+    // query actually looks like a season/sequel query so titles such as
+    // "Korean War" are not damaged.
+    const looksSeasonLike = /(?:\bpart\b|\bpt\.?|\bseason\b|\bs\d{1,2}\s*e\d{1,2}\b|第\s*[零一二三四五六七八九十\d]+\s*[季部集]?|\s+\d{1,2}\s*$)/i.test(tvText);
+    let qualifierLanguages: string[] = [];
+    let qualifierCountries: string[] = [];
+    if (looksSeasonLike) {
+        const q = extractQueryQualifiers(tvText);
+        tvText = q.text;
+        qualifierLanguages = q.languages;
+        qualifierCountries = q.countries;
+    }
+    let coreForScore = tvText.trim() || original;
     const first = extractTrailingYear(tvText);
     if (first.year != null) {
         tvText = first.text;
         year = first.year;
     }
-    const parsed = parseSeasonSuffix(tvText);
+    let parsed = parseSeasonSuffix(tvText);
+    // Bare numeric sequel: "Signal 2" / "signal Korean 2" -> base "signal", season 2.
+    // Only for small season-like numbers (2..30); "Blade Runner 2049" is
+    // untouched (4 digits) and direct title lookups still run first.
+    if (parsed.season == null) {
+        const bare = tvText.match(/^(.+?)\s+(\d{1,2})$/);
+        if (bare && cleanSeasonBase(bare[1]).length >= 2) {
+            const n = parseInt(bare[2], 10);
+            if (n >= 2 && n <= 30) parsed = { base: cleanSeasonBase(bare[1]), season: n };
+        }
+    }
     let base = parsed.base || tvText;
     const season = parsed.season;
     if (year == null) {
@@ -393,5 +501,7 @@ export const normalizeSearchQuery = (raw: string, type?: string): NormalizedSear
         year,
         coreQuery: coreForScore,
         ...baseExtras,
+        ...(qualifierLanguages.length > 0 ? { qualifierLanguages } : {}),
+        ...(qualifierCountries.length > 0 ? { qualifierCountries } : {}),
     };
 };

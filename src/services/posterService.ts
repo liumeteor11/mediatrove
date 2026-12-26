@@ -39,16 +39,33 @@ export const getLocalPoster = async (id: string): Promise<string | null> => {
     return task;
 };
 
+export const invalidateLocalPoster = (id: string): void => {
+    localMemo.delete(id);
+    inFlight.delete(id);
+};
+
 /** Downloads url into the local poster cache (proxy-aware on desktop). */
 export const cachePoster = async (id: string, url: string): Promise<boolean> => {
     try {
         if (!isTauri || !url) return false;
         await invoke('cache_poster', { id, url });
+        // The in-memory memo may still hold the previous poster's bytes.
+        invalidateLocalPoster(id);
         const uri = await getLocalPoster(id);
         return !!uri;
     } catch {
         return false;
     }
+};
+
+/** Replaces the cached poster file for an item (used when a repair picks a
+ *  new poster URL). Removes the old file first so a stale/black cached image
+ *  can never mask the fresh remote one. */
+export const replaceLocalPoster = async (id: string, url: string): Promise<boolean> => {
+    invalidateLocalPoster(id);
+    if (!isTauri || !url) return false;
+    try { await invoke('remove_poster', { id }); } catch {}
+    return await cachePoster(id, url);
 };
 
 /**

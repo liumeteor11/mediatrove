@@ -98,6 +98,12 @@ export const SearchPage: React.FC = () => {
 
   // Live status line under the search box while a search runs; literal keys
   // so the i18n audit can see them.
+  // Show a capped early snapshot only when the full search is slow; fast
+  // searches render the final sorted list once instead of flashing dozens
+  // of unsorted base results.
+  const PARTIAL_REVEAL_DELAY_MS = 2500;
+  const PARTIAL_RESULT_CAP = 12;
+
   const phaseLabels: Record<SearchPhase, string> = {
     sources: t('search_page.phase_sources'),
     rewrite: t('search_page.phase_rewrite'),
@@ -235,16 +241,30 @@ export const SearchPage: React.FC = () => {
         }
     }, 10000); // 10 seconds
 
+    let partialTimer: ReturnType<typeof setTimeout> | undefined;
+    let latestPartial: MediaItem[] | null = null;
+    let partialRevealed = false;
     try {
+      partialTimer = setTimeout(() => {
+        if (!isOpActive(opId)) return;
+        if (latestPartial && latestPartial.length > 0) {
+          partialRevealed = true;
+          setResults(latestPartial.slice(0, PARTIAL_RESULT_CAP));
+        }
+      }, PARTIAL_REVEAL_DELAY_MS);
+
       const data = await searchMedia(q, selectedType, (phase) => {
         // Phase updates from a superseded search must not overwrite the UI.
         if (isOpActive(opId)) useSearchStore.getState().setSearchPhase(phase);
       }, (partial) => {
-        // API results (TMDB/Bangumi/plugins) land in 2-3s: render them while
-        // the AI round keeps running. The resolved list replaces this below.
-        if (isOpActive(opId)) setResults(partial);
+        // Keep the latest snapshot, but only reveal it after the slow-search
+        // threshold (and never more than 12 rows).
+        if (!isOpActive(opId)) return;
+        latestPartial = partial;
+        if (partialRevealed) setResults(partial.slice(0, PARTIAL_RESULT_CAP));
       });
       clearTimeout(timeoutId);
+      clearTimeout(partialTimer);
       
       if (!isOpActive(opId)) return;
       const duration = Math.round(performance.now() - startTs);
@@ -278,6 +298,8 @@ export const SearchPage: React.FC = () => {
       if (isOpActive(opId)) setError(`${t('search_page.search_error')} ${errorMsg}`);
       toast.error(t('search_page.search_error'));
     } finally {
+      clearTimeout(timeoutId);
+      if (partialTimer) clearTimeout(partialTimer);
       if (isOpActive(opId)) {
         setSearchLoading(false);
         setSearchPhase(null);

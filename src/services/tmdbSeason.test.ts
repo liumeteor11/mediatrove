@@ -144,3 +144,52 @@ assert.deepStrictEqual(normalizeSearchQuery('The Three-Body Problem novel comple
     wantsComplete: true,
 });
 console.log('tmdbSeason tests passed');
+
+// Qualifier-aware season queries: "signal Korean part 2" / "signal Korean 2"
+assert.deepStrictEqual(normalizeSearchQuery('signal Korean part 2', 'All'), {
+    raw: 'signal Korean part 2',
+    base: 'signal',
+    season: 2,
+    year: null,
+    coreQuery: 'signal part 2',
+    qualifierLanguages: ['ko'],
+    qualifierCountries: ['KR'],
+});
+assert.deepStrictEqual(normalizeSearchQuery('signal Korean 2', 'All'), {
+    raw: 'signal Korean 2',
+    base: 'signal',
+    season: 2,
+    year: null,
+    coreQuery: 'signal 2',
+    qualifierLanguages: ['ko'],
+    qualifierCountries: ['KR'],
+});
+assert.deepStrictEqual(normalizeSearchQuery('signal 2', 'All'), {
+    raw: 'signal 2',
+    base: 'signal',
+    season: 2,
+    year: null,
+    coreQuery: 'signal 2',
+});
+assert.deepStrictEqual(normalizeSearchQuery('signal Japanese 2', 'All'), {
+    raw: 'signal Japanese 2',
+    base: 'signal',
+    season: 2,
+    year: null,
+    coreQuery: 'signal 2',
+    qualifierLanguages: ['ja'],
+    qualifierCountries: ['JP'],
+});
+// Trailing alias after a season marker
+assert.deepStrictEqual(parseSeasonSuffix('Signal: Part 2 (The Second Signal)'), {
+    base: 'Signal', season: 2,
+});
+// Region/language words are kept when they are part of a title (not a season query)
+assert.strictEqual(normalizeSearchQuery('Korean War', 'Movie').base, 'Korean War');
+console.log('signal season/alias tests passed');
+
+// Season marker inside trailing alias parentheses
+assert.deepStrictEqual(parseSeasonSuffix('The Second Signal (Signal: Part 2)'), {
+    base: 'Signal', season: 2,
+});
+console.log('paren season tests passed');

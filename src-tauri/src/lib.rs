@@ -2269,6 +2269,13 @@ struct PosterPayload {
 }
 
 #[tauri::command]
+fn remove_poster(id: String, db: State<Arc<Database>>) -> Result<(), String> {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if id.is_empty() { return Err("INVALID_POSTER_ID".to_string()); }
+    db.remove_poster_file(&id)
+}
+
+#[tauri::command]
 fn get_poster_base64(id: String, db: State<Arc<Database>>) -> Result<Option<PosterPayload>, String> {
     let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     match db.read_poster_file(&id)? {
@@ -2737,6 +2744,7 @@ pub fn run() {
             reset_user_password,
             migrate_guest_data,
             cache_poster,
+            remove_poster,
             get_poster_base64,
             save_poster_data,
             get_sync_token,
