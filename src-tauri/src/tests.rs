@@ -170,6 +170,45 @@ fn test_douban_request_headers() {
 }
 
 #[test]
+fn test_pick_bilibili_cover_matches_title_and_season() {
+    let payload = serde_json::json!({
+        "code": 0,
+        "data": { "result": [
+            // First result is a generic season-only title and must not win
+            // despite its huge play count.
+            { "title": "<em class=\"keyword\">第三季</em>", "pic": "//i0.hdslb.com/generic.jpg", "arcurl": "http://www.bilibili.com/video/av1", "author": "x", "play": 9999999 },
+            { "title": "<em class=\"keyword\">污染者</em> 第三季 第一集", "pic": "//i1.hdslb.com/wuran.jpg", "arcurl": "http://www.bilibili.com/video/av2", "author": "低雅人士zxstudio", "play": 100 },
+            // A different season must never stand in for the requested one.
+            { "title": "污染者 第二季 第一集", "pic": "//i2.hdslb.com/wuran-s2.jpg", "arcurl": "http://www.bilibili.com/video/av3", "author": "x", "play": 1000 }
+        ] }
+    });
+    let picked = crate::pick_bilibili_cover("《污染者》 第三季", &payload).expect("should pick a cover");
+    assert_eq!(picked["image"], "https://i1.hdslb.com/wuran.jpg");
+    assert_eq!(picked["url"], "https://www.bilibili.com/video/av2");
+    assert_eq!(picked["title"], "污染者 第三季 第一集");
+}
+
+#[test]
+fn test_pick_bilibili_cover_rejects_unrelated() {
+    let payload = serde_json::json!({
+        "code": 0,
+        "data": { "result": [
+            { "title": "司思", "pic": "//i0.hdslb.com/sisi.jpg", "arcurl": "http://x", "author": "a", "play": 1000 }
+        ] }
+    });
+    assert!(crate::pick_bilibili_cover("探明司", &payload).is_none());
+}
+
+#[test]
+fn test_bili_season_parsing() {
+    assert_eq!(crate::bili_strip_season("污染者第三季"), "污染者");
+    assert_eq!(crate::bili_season_info("signalseason2").map(|(_, _, n)| n), Some(2));
+    assert_eq!(crate::bili_season_info("污染者第十二季").map(|(_, _, n)| n), Some(12));
+    assert_eq!(crate::bili_season_info("污染者第3季第1集").map(|(_, _, n)| n), Some(3));
+    assert_eq!(crate::bili_strip_season("探明司"), "探明司");
+}
+
+#[test]
 fn test_distilled_character_serialization() {
     use crate::models::{CharacterCorrection, DistilledCharacter, ExpressionDNA};
 
@@ -1548,6 +1587,7 @@ async fn test_deepseek_search_parses_results() {
         &url,
         "inception",
         "k",
+        None,
         std::time::Duration::from_secs(5),
     )
     .await
@@ -1557,6 +1597,43 @@ async fn test_deepseek_search_parses_results() {
     assert_eq!(items[0].link, "https://example.com/inception");
     assert_eq!(items[0].snippet, "A 2010 film");
     assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+const DEEPSEEK_IMAGE_SEARCH_OK: &str = r#"{"type":"text_to_image","results":[{"image":{"originurl":"https://img.example.com/poster.jpg","image_alt":"Example poster","url":"https://image.deepseek.com/proxy/abc","thumbnail_url":"https://image.deepseek.com/proxy/abc-thumb"},"rerank_score":2.2,"title":"Example Poster","url":"https://example.com/posters/example","snippet":"A poster","summary":"longer","content":[],"site_name":"Example","site_icon":null,"date":null,"authority":2}]}"#;
+
+#[tokio::test]
+async fn test_deepseek_image_search_parses_image_results() {
+    let (url, hits) =
+        spawn_sequential_http_server(vec![(200, "application/json", DEEPSEEK_IMAGE_SEARCH_OK, false)])
+            .await;
+    let items = crate::deepseek_search_with(
+        &ddg_test_client(),
+        &url,
+        "example poster",
+        "k",
+        Some("image"),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    // The hosted proxy URL is preferred: it works in an <img> tag without an
+    // API key; the origin URL stays in metadata for diagnostics/repair.
+    assert_eq!(items[0].image.as_deref(), Some("https://image.deepseek.com/proxy/abc"));
+    assert_eq!(items[0].link, "https://example.com/posters/example");
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn test_parse_bing_images_extracts_result_metadata() {
+    let html = r#"<div><a class="iusc" m="{&quot;murl&quot;:&quot;https://img.example.com/poster.jpg&quot;,&quot;turl&quot;:&quot;https://tse1.mm.bing.net/th?id=abc&quot;,&quot;purl&quot;:&quot;https://example.com/page&quot;,&quot;t&quot;:&quot;Example Poster&quot;,&quot;desc&quot;:&quot;A poster&quot;}">x</a><a class="iusc" m="{&quot;murl&quot;:&quot;&quot;,&quot;turl&quot;:&quot;https://tse1.mm.bing.net/th?id=def&quot;}">y</a></div>"#;
+    let items = crate::parse_bing_images(html);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].image.as_deref(), Some("https://img.example.com/poster.jpg"));
+    assert_eq!(items[0].link, "https://example.com/page");
+    assert_eq!(items[0].title, "Example Poster");
+    // A missing murl falls back to the thumbnail URL.
+    assert_eq!(items[1].image.as_deref(), Some("https://tse1.mm.bing.net/th?id=def"));
 }
 
 #[tokio::test]
@@ -1580,6 +1657,7 @@ async fn test_deepseek_search_retries_a_body_that_stalls_after_the_headers() {
         &url,
         "inception",
         "k",
+        None,
         std::time::Duration::from_millis(300),
     )
     .await
@@ -1609,6 +1687,7 @@ async fn test_deepseek_search_gives_up_after_two_stalled_attempts() {
         &url,
         "inception",
         "k",
+        None,
         std::time::Duration::from_millis(300),
     )
     .await
@@ -1637,6 +1716,7 @@ async fn test_deepseek_search_does_not_retry_a_rejected_request() {
             &url,
             "inception",
             "k",
+            None,
             std::time::Duration::from_secs(5),
         )
         .await
@@ -1662,6 +1742,7 @@ async fn test_deepseek_search_retries_a_server_error() {
         &url,
         "inception",
         "k",
+        None,
         std::time::Duration::from_secs(5),
     )
     .await
@@ -1669,3 +1750,4 @@ async fn test_deepseek_search_retries_a_server_error() {
     assert_eq!(items.len(), 1);
     assert_eq!(hits.lock().unwrap().len(), 2);
 }
+

@@ -100,6 +100,24 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 const retryAt = new Map<string, number>();
 const RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+// Automatic placeholder recovery can run for every visible card at once;
+// bound concurrency so a big collection doesn't burst the poster sources.
+const RETRY_MAX_CONCURRENCY = 3;
+let retryActive = 0;
+const retryQueue: Array<() => void> = [];
+const acquireRetrySlot = (): Promise<void> => new Promise((resolve) => {
+    if (retryActive < RETRY_MAX_CONCURRENCY) {
+        retryActive++;
+        resolve();
+    } else {
+        retryQueue.push(() => { retryActive++; resolve(); });
+    }
+});
+const releaseRetrySlot = () => {
+    retryActive = Math.max(0, retryActive - 1);
+    const next = retryQueue.shift();
+    if (next) next();
+};
 
 /**
  * Re-searches an alternative poster for an item whose image failed to load
@@ -111,11 +129,14 @@ export const resolvePosterRetry = async (item: MediaItem): Promise<string | unde
     const now = Date.now();
     if (now - (retryAt.get(item.id) || 0) < RETRY_COOLDOWN_MS) return undefined;
     retryAt.set(item.id, now);
+    await acquireRetrySlot();
     try {
         const year = (item.releaseDate || '').split('-')[0] || '';
         const { picked } = await fetchPosterFromSearch(item.title, year, item.type);
         return picked || undefined;
     } catch {
         return undefined;
+    } finally {
+        releaseRetrySlot();
     }
 };

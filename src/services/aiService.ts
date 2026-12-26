@@ -467,6 +467,11 @@ const fetchPosterFromTMDB = async (title: string, year: string, type: string): P
         : /movie|film|电影/.test(t) ? 'movie'
         : null;
     if (!kind) return undefined;
+    // TMDB barely indexes Douyin-native short dramas, and a loose tv search
+    // ("污染者" -> some unrelated show) would otherwise hand back wrong
+    // artwork and block the Douban/Bilibili sources. Only trust an exact title
+    // match (with the release year when known) for short dramas.
+    const isShortDrama = /short\s*drama|短剧/.test(t);
     try {
         // Search the season-stripped base title for TV: TMDB search neither
         // matches "终极名单 第二季"-style queries reliably nor carries
@@ -485,27 +490,39 @@ const fetchPosterFromTMDB = async (title: string, year: string, type: string): P
         const normKey = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
         const qb = normKey(base);
         let best: any = undefined;
-        if (kind === 'tv' && season != null) {
-            // The release year of a season-suffixed item is the season's
-            // premiere year, not the show's first-air year. Prefer the show
-            // whose title equals the base title ("Signal", not "Anonymous
-            // Signal" 2025 or "Heart Signal").
-            best = results.find((r: any) => [r.name, r.title, r.original_name, r.original_title]
-                .some((v: any) => normKey(v) === qb)) || undefined;
-        }
-        if (!best && yNum !== null) {
-            // Release year within ±1 (streaming dates often shift by a year).
-            best = results.find((r: any) => {
-                const d = String(r.release_date || r.first_air_date || '');
-                const cy = parseInt(d.slice(0, 4), 10);
-                return !isNaN(cy) && Math.abs(cy - yNum) <= 1;
-            });
-        }
-        if (!best) {
-            const qn = normKey(title);
-            best = results.find((r: any) => normKey(r.title || r.name) === qn)
-                || results.find((r: any) => normKey(r.title || r.name) === qb)
-                || results[0];
+        if (isShortDrama) {
+            const yearMatches = (r: any) => {
+                if (yNum === null) return true;
+                const cy = parseInt(String(r.release_date || r.first_air_date || '').slice(0, 4), 10);
+                return isNaN(cy) || Math.abs(cy - yNum) <= 1;
+            };
+            const exact = results.find((r: any) => [r.name, r.title, r.original_name, r.original_title]
+                .some((v: any) => normKey(v) === qb) && yearMatches(r));
+            if (!exact) return undefined;
+            best = exact;
+        } else {
+            if (kind === 'tv' && season != null) {
+                // The release year of a season-suffixed item is the season's
+                // premiere year, not the show's first-air year. Prefer the show
+                // whose title equals the base title ("Signal", not "Anonymous
+                // Signal" 2025 or "Heart Signal").
+                best = results.find((r: any) => [r.name, r.title, r.original_name, r.original_title]
+                    .some((v: any) => normKey(v) === qb)) || undefined;
+            }
+            if (!best && yNum !== null) {
+                // Release year within ±1 (streaming dates often shift by a year).
+                best = results.find((r: any) => {
+                    const d = String(r.release_date || r.first_air_date || '');
+                    const cy = parseInt(d.slice(0, 4), 10);
+                    return !isNaN(cy) && Math.abs(cy - yNum) <= 1;
+                });
+            }
+            if (!best) {
+                const qn = normKey(title);
+                best = results.find((r: any) => normKey(r.title || r.name) === qn)
+                    || results.find((r: any) => normKey(r.title || r.name) === qb)
+                    || results[0];
+            }
         }
         // Prefer the season-specific poster for later seasons; the show-level
         // poster_path is usually season 1's artwork.
@@ -5353,7 +5370,47 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
         }
     }
 
+    // Bilibili video search: Douyin-native short dramas (AI漫剧 etc.) are
+    // routinely mirrored there under the same title, often by the original
+    // creator, and the cover is available without an API key or login. This is
+    // the keyless source for titles TMDB/Douban/OMDb don't index.
+    const tryBilibiliCover = async (searchTitle: string): Promise<string | undefined> => {
+        if (!isTauriEnv) return undefined;
+        const kindLc = String(type || '').toLowerCase();
+        // Short dramas and "Other" (games, audio dramas, art books) both have
+        // strong Bilibili coverage; title matching in the backend keeps
+        // unrelated uploads out.
+        if (!/short\s*drama|短剧|^short$|^other$/.test(kindLc)) return undefined;
+        if (detectQueryLang(searchTitle) !== 'zh') return undefined;
+        try {
+            const t0 = performance.now();
+            const outB = await invoke<string>('bilibili_cover', { title: searchTitle, kind: kindLc });
+            try {
+                useAIStore.getState().appendLog({
+                    id: uuidv4(),
+                    ts: Date.now(),
+                    channel: 'search',
+                    provider: 'bilibili',
+                    query: searchTitle,
+                    request: { title: searchTitle, kind: kindLc },
+                    response: outB,
+                    durationMs: Math.round(performance.now() - t0),
+                    searchType: 'image'
+                });
+            } catch {}
+            const v = JSON.parse(outB || '{}');
+            if (v?.ok && v?.image && await checkImage(v.image)) return v.image;
+        } catch {}
+        return undefined;
+    };
+
     if (!enableSearch) {
+        const biliOffline = await tryBilibiliCover(title);
+        if (biliOffline) {
+            setPreferredPoster(cacheKey, biliOffline);
+            updatePosterCandidates(cacheKey, [biliOffline], biliOffline);
+            return { picked: biliOffline, candidates: [biliOffline] };
+        }
         const omdb = await fetchPosterFromOMDB(title, year);
         if (omdb) {
             setPreferredPoster(cacheKey, omdb);
@@ -5406,6 +5463,9 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                 if (v?.image && await checkImage(v.image)) return v.image;
             } catch {}
         }
+        // 2a. Bilibili covers for short dramas (see tryBilibiliCover).
+        const bili = await tryBilibiliCover(searchTitle);
+        if (bili) return bili;
         // 2b. iTunes album art (music; keyless, global coverage). For Latin
         // titles it leads — Bangumi's Western album matching is loose; CJK
         // titles try Bangumi first instead (block 2d below).
@@ -5431,13 +5491,50 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
         }
         // 2c. Bangumi covers (books/comics/music/anime-adjacent series; keyless,
         // strong for CJK — OMDb/TMDB are English-first and mostly miss these).
-        if (kindLc === 'book' || kindLc === 'comic' || kindLc === 'music' || kindLc === 'tv series') {
+        // "Other" also lives here: games, audio dramas and art books are Bangumi
+        // subjects even though they have no TMDB/OMDb entry.
+        if (kindLc === 'book' || kindLc === 'comic' || kindLc === 'music' || kindLc === 'tv series' || kindLc === 'other') {
             try {
-                const bType = kindLc === 'comic' ? 1 : kindLc === 'music' ? 3 : kindLc === 'book' ? 1 : 2;
+                const bType = kindLc === 'comic' ? 1 : kindLc === 'music' ? 3 : kindLc === 'book' ? 1 : kindLc === 'other' ? undefined : 2;
                 const bg = await searchBangumi(searchTitle, bType);
-                const hit = Array.isArray(bg) ? bg.find((x: any) => x?.images?.large || x?.images?.common) : null;
+                const normKey = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+                const qk = normKey(searchTitle);
+                const titleMatches = (x: any) => {
+                    if (kindLc !== 'other') return true;
+                    return [x?.name_cn, x?.name].some((n: any) => {
+                        const k = normKey(n);
+                        return !!k && (k === qk || k.includes(qk) || (qk.includes(k) && k.length >= 2));
+                    });
+                };
+                const hit = Array.isArray(bg)
+                    ? bg.find((x: any) => (x?.images?.large || x?.images?.common) && titleMatches(x))
+                    : null;
                 const cov = hit ? normalizeImageUrl(String(hit.images.large || hit.images.common || '').replace(/^http:\/\//i, 'https://')) : undefined;
                 if (cov && await checkImage(cov)) return cov;
+            } catch {}
+        }
+        // 2c2. iTunes audiobook art for "Other" (audiobooks / audio dramas).
+        // Bangumi covers some of these, but Apple's catalog is stronger for
+        // Western audiobooks; title matching keeps unrelated hits out.
+        if (kindLc === 'other') {
+            try {
+                const res = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(searchTitle)}&entity=audiobook&limit=5`, { timeoutMs: 8000 });
+                if (res.ok) {
+                    const data = await res.json();
+                    const normKey = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+                    const qk = normKey(searchTitle);
+                    const hit = Array.isArray(data?.results)
+                        ? data.results.find((r: any) => {
+                            if (!r?.artworkUrl100) return false;
+                            const k = normKey(r.collectionName || r.trackName);
+                            return !!k && (k === qk || k.includes(qk) || (qk.includes(k) && k.length >= 2));
+                        })
+                        : null;
+                    if (hit) {
+                        const art = normalizeImageUrl(String(hit.artworkUrl100).replace('100x100bb', '600x600bb'));
+                        if (art && await checkImage(art)) return art;
+                    }
+                }
             } catch {}
         }
         // 2d. iTunes for CJK music titles that Bangumi missed.
@@ -5512,7 +5609,11 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
     // Cross-language retry: OMDb/TMDB/Wikipedia are English-first — when a
     // Chinese title missed every API source, run the whole chain once more
     // with the English title (Wikipedia flips to en in this pass).
-    const enTitle = await translateTitleToEnglish(title);
+    // Short dramas don't benefit from this (and the AI translation round-trip
+    // would cost a call per card), so skip it for them.
+    const enTitle = /short\s*drama|短剧/.test(String(type || '').toLowerCase())
+        ? undefined
+        : await translateTitleToEnglish(title);
     if (enTitle) {
         const retryPicked = await tryApiSources(enTitle, true);
         if (retryPicked) {
@@ -5529,6 +5630,9 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
     // Construct a more specific query — localized terms follow the searched
     // title's language, not the UI language.
     const isChinese = detectQueryLang(title) === 'zh';
+    const typeLc = String(type || '').toLowerCase();
+    const isShortDramaType = /short\s*drama|短剧/.test(typeLc);
+    const isOtherType = typeLc === 'other' || typeLc === '其他';
     let query = "";
 
     if (isChinese) {
@@ -5547,6 +5651,32 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
     } else {
         query = `"${title}" ${yearToken ? `${yearToken} ` : ''}${type} poster`;
     }
+
+    // Image-search query variants. Short dramas live on Douyin/Kuaishou/
+    // Hongguo etc. with little text indexing, so try "短剧 海报", plain
+    // "海报" and "封面"; "Other" works (games, audio dramas, art books) have
+    // no single authoritative source, so generic cover/poster wording is used.
+    const imageQueryVariants = (() => {
+        const yearPart = yearToken ? `${yearToken} ` : '';
+        const raw = title.trim();
+        let variants: string[];
+        if (isChinese) {
+            if (isShortDramaType) {
+                variants = [`${raw} ${yearPart}短剧 海报`, `${raw} ${yearPart}海报`, `${raw} ${yearPart}封面`];
+            } else if (isOtherType) {
+                variants = [`${raw} ${yearPart}封面`, `${raw} ${yearPart}海报`, `${raw} ${yearPart}图片`];
+            } else {
+                variants = [query];
+            }
+        } else if (isShortDramaType) {
+            variants = [`"${raw}" short drama poster`, `"${raw}" poster`, query];
+        } else if (isOtherType) {
+            variants = [`"${raw}" cover`, `"${raw}" poster`, query];
+        } else {
+            variants = [query];
+        }
+        return Array.from(new Set(variants.filter(Boolean))).slice(0, 3);
+    })();
 
     // ...
 
@@ -5578,11 +5708,10 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
             if (!normalized) return false;
             return /\.(jpg|jpeg|png|webp|gif)(\?.*)?$/i.test(normalized);
         };
-        const isPosterDetailLink = (u: string): boolean => {
+        const isStrictPosterDetailLink = (u: string): boolean => {
             const host = normalizeHost(u);
             if (!host) return false;
-            const lower = u.toLowerCase();
-            if (lower.includes('douban.com/subject/')) return true;
+            if (u.toLowerCase().includes('douban.com/subject/')) return true;
             // Per-season Wikipedia articles (e.g. "The Simpsons season 38")
             // expose their poster as og:image — they are detail pages too.
             if (host === 'wikipedia.org' || host.endsWith('.wikipedia.org')) return true;
@@ -5591,12 +5720,28 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                 return host === dom || host.endsWith(`.${dom}`) || u.toLowerCase().includes(dom);
             });
         };
+        const isPosterDetailLink = (u: string): boolean => {
+            if (isStrictPosterDetailLink(u)) return true;
+            const host = normalizeHost(u);
+            if (!host) return false;
+            // Chinese short dramas and "Other" works (games, audio dramas) are
+            // discussed on platform/encyclopedia pages whose og:image is the
+            // only poster-sized image. These are content pages, not nav/search
+            // pages (filtered below), and this path only runs after every
+            // direct image source missed.
+            const mediaPageHosts = [
+                'douyin.com', 'iesdouyin.com', 'bilibili.com', 'kuaishou.com',
+                'baike.baidu.com', 'v.qq.com', 'iqiyi.com', 'youku.com', 'mgtv.com',
+                'bangumi.tv', 'bgm.tv', 'douban.com'
+            ];
+            return mediaPageHosts.some(d => host === d || host.endsWith(`.${d}`));
+        };
 
         const hasBannedImageKeyword = (value: string) => {
             const s = String(value || '').toLowerCase();
             return /(^|[\/_\-])(social|logo|site|default)([\/_\-]|$)/.test(s);
         };
-        const pickFromResults = async (arr: any[]): Promise<{ picked?: string; candidates: string[] }> => {
+        const pickFromResults = async (arr: any[], opts: { requireTitleMatch?: boolean } = {}): Promise<{ picked?: string; candidates: string[] }> => {
             if (!Array.isArray(arr) || arr.length === 0) return { candidates: [] };
             const norm = (v: any) => String(v ?? '').toLowerCase().trim();
             const normalizeMatch = (v: any) => norm(v).replace(/[^\p{L}\p{N}]+/gu, '');
@@ -5621,6 +5766,15 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                 if (url.includes('moviepostersgallery.com')) return 55;
                 if (url.includes('imdb.com')) return 78;
                 if (url.includes('pinterest.com')) return 40;
+                // Chinese short-drama platforms: a direct artwork CDN is a
+                // strong signal even though the page itself may be a video.
+                if (url.includes('douyinpic.com') || url.includes('douyinvod.com') || url.includes('bytedance.com')) return 85;
+                if (url.includes('hdslb.com') || url.includes('biliimg.com')) return 82;
+                if (url.includes('kwimgs.com') || url.includes('kuaishou.com')) return 80;
+                if (url.includes('qpic.cn') || url.includes('gtimg.com')) return 80;
+                if (url.includes('iqiyipic.com')) return 80;
+                if (url.includes('ykimg.com') || url.includes('youku.com')) return 80;
+                if (url.includes('hitv.com') || url.includes('mgtv.com')) return 80;
                 return 50;
             };
             const scoreSizeHint = (u: string) => {
@@ -5674,10 +5828,15 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
 
             const candidates = arr
                 .flatMap((r: any) => {
+                    const match = scoreMatch(r);
+                    // Keyless engines (Bing) can return completely unrelated
+                    // images for obscure titles; without a title/snippet
+                    // connection the result is more likely wrong than useful.
+                    if (opts.requireTitleMatch && match <= 0) return [];
                     const out: Array<{ url: string; score: number }> = [];
-                    if (typeof r?.image === 'string') out.push({ url: r.image, score: scoreMatch(r) });
+                    if (typeof r?.image === 'string') out.push({ url: r.image, score: match });
                     const l = r?.link;
-                    if (typeof l === 'string' && isImageUrl(l)) out.push({ url: l, score: scoreMatch(r) });
+                    if (typeof l === 'string' && isImageUrl(l)) out.push({ url: l, score: match });
                     return out;
                 })
                 .filter((u: any) => typeof u?.url === 'string')
@@ -5713,15 +5872,28 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
             return { candidates: uniqueOrdered };
         };
 
-        const tryPickOgImageFromPages = async (arr: any[]): Promise<string | undefined> => {
+        const tryPickOgImageFromPages = async (arr: any[], allowMediaPages = false): Promise<string | undefined> => {
             if (!isTauriEnv) return undefined;
             if (!Array.isArray(arr) || arr.length === 0) return undefined;
+            const isContentPage = (l: string) => {
+                try {
+                    const u = new URL(l);
+                    const p = u.pathname.toLowerCase();
+                    // Search/home pages expose the site logo as og:image, not
+                    // the work's poster.
+                    if (!p || p === '/' || p.includes('/search')) return false;
+                    return true;
+                } catch {
+                    return false;
+                }
+            };
             const pages = Array.from(new Set(
                 arr
                     .map((r: any) => r?.link)
                     .filter((l: any) => typeof l === 'string')
                     .filter((l: string) => !isImageUrl(l))
-                    .filter((l: string) => isPosterDetailLink(l))
+                    .filter((l: string) => isContentPage(l))
+                    .filter((l: string) => allowMediaPages ? isPosterDetailLink(l) : isStrictPosterDetailLink(l))
                     .slice(0, 3)
             ));
 
@@ -5760,6 +5932,7 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
             const serperKey = getDecryptedSerperKey();
             const yandexKey = getDecryptedYandexKey();
             const yandexUser = yandexSearchLogin;
+            const deepseekKey = searchProvider === 'deepseek' ? getDecryptedApiKey() : '';
 
             const baseConfig = {
                 proxy_url: getProxyUrl(),
@@ -5771,13 +5944,17 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                 if (vertexKey && vertexSearchProject && vertexSearchEngine) out.push({ provider: 'vertex', api_key: vertexKey, project: vertexSearchProject, engine: vertexSearchEngine, location: vertexSearchLocation || 'global' });
                 if (serperKey) out.push({ provider: 'serper', api_key: serperKey });
                 if (yandexKey && yandexUser) out.push({ provider: 'yandex', api_key: yandexKey, user: yandexUser });
+                // DeepSeek's Search API gained text_to_image on 2026-12-25;
+                // it is a paid engine, so it only runs when selected.
+                if (deepseekKey) out.push({ provider: 'deepseek', api_key: deepseekKey });
                 out.push({ provider: 'duckduckgo' });
                 return out;
             })();
 
-            // Vertex AI Search has no image-search endpoint; posters come from
-            // Serper here and from the API chain / wiki fallbacks above.
-            const imageProviders = providerList.filter(p => p.provider === 'serper');
+            // Vertex AI Search and DuckDuckGo have no image-search endpoint;
+            // posters come from Serper/DeepSeek here, the keyless Bing fallback
+            // below, and the API chain / wiki fallbacks above.
+            const imageProviders = providerList.filter(p => p.provider === 'serper' || p.provider === 'deepseek');
 
             const runWebSearch = async (qv: string, p: { provider: TauriSearchProvider; api_key?: string; project?: string; engine?: string; location?: string; user?: string }, search_type: 'image' | 'text') => {
                 const rustConfig = {
@@ -5813,23 +5990,64 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                 return parsed;
             };
 
-            for (const qv of queryVariants) {
+            for (const qv of imageQueryVariants) {
                 for (const p of imageProviders) {
                     try {
                         const parsed = await runWebSearch(qv, p, 'image');
-                        const { picked, candidates } = await pickFromResults(parsed);
+                        const { picked, candidates } = await pickFromResults(parsed, { requireTitleMatch: p.provider === 'deepseek' });
                         if (candidates && candidates.length > 0) updatePosterCandidates(cacheKey, candidates, picked);
                         if (picked) { setPreferredPoster(cacheKey, picked); return { picked, candidates }; }
-                        const ogPicked = await tryPickOgImageFromPages(parsed);
+                        const ogPicked = await tryPickOgImageFromPages(parsed, isShortDramaType || isOtherType);
                         if (ogPicked) { setPreferredPoster(cacheKey, ogPicked); return { picked: ogPicked, candidates }; }
                     } catch {}
                 }
             }
 
+            // Keyless fallback: Bing image search needs no API key and works
+            // from mainland China. It is less precise than the paid engines, so
+            // it only runs after they produced nothing.
+            const runBingImageSearch = async (qv: string): Promise<any[]> => {
+                const start = performance.now();
+                const out = await invoke<string>('bing_image_search', {
+                    query: qv,
+                    config: { proxy_url: getProxyUrl(), use_system_proxy: useSystemProxy }
+                });
+                try {
+                    useAIStore.getState().appendLog({
+                        id: uuidv4(),
+                        ts: Date.now(),
+                        channel: 'search',
+                        provider: 'bing',
+                        query: qv,
+                        request: { query: qv },
+                        response: out,
+                        durationMs: Math.round(performance.now() - start),
+                        searchType: 'image'
+                    });
+                } catch {}
+                try {
+                    const v = JSON.parse(out);
+                    return Array.isArray(v) ? v : [];
+                } catch {
+                    return [];
+                }
+            };
+            for (const qv of imageQueryVariants) {
+                try {
+                    const parsed = await runBingImageSearch(qv);
+                    // Bing's index is noisy for obscure Chinese short dramas;
+                    // require a title/snippet match so junk images are never
+                    // saved as the poster.
+                    const { picked, candidates } = await pickFromResults(parsed, { requireTitleMatch: true });
+                    if (candidates && candidates.length > 0) updatePosterCandidates(cacheKey, candidates, picked);
+                    if (picked) { setPreferredPoster(cacheKey, picked); return { picked, candidates }; }
+                } catch {}
+            }
+
             const textQueryVariants = (() => {
                 const base = isChinese ? `${title} 海报` : `"${title}" poster`;
-                const all = [base, ...queryVariants];
-                return Array.from(new Set(all)).slice(0, 4);
+                const all = [base, ...queryVariants, ...imageQueryVariants];
+                return Array.from(new Set(all)).slice(0, 5);
             })();
 
             // The DuckDuckGo Instant Answer API is not a web search — poster
@@ -5845,14 +6063,14 @@ export const fetchPosterFromSearch = async (title: string, year: string, type: s
                         const { picked, candidates } = await pickFromResults(parsed);
                         if (candidates && candidates.length > 0) updatePosterCandidates(cacheKey, candidates, picked);
                         if (picked) { setPreferredPoster(cacheKey, picked); return { picked, candidates }; }
-                        const ogPicked = await tryPickOgImageFromPages(parsed);
+                        const ogPicked = await tryPickOgImageFromPages(parsed, isShortDramaType || isOtherType);
                         if (ogPicked) { setPreferredPoster(cacheKey, ogPicked); return { picked: ogPicked, candidates }; }
                     } catch {}
                 }
             }
         }
         else {
-            for (const qv of queryVariants) {
+            for (const qv of imageQueryVariants) {
                 let results: any[] = [];
 
                 // Vertex AI Search has no image-search endpoint; web mode relies

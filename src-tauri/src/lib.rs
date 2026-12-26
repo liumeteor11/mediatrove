@@ -445,10 +445,11 @@ async fn serper_search(client: &Client, query: &str, api_key: &str, search_type:
     Ok(results)
 }
 
-/// DeepSeek's standalone Search API (docs 2026-10): POST /v1/tools/search,
-/// Bearer-authenticated with the same key as the chat API, backed by their
-/// in-house engine. Results come back ranked (rerank_score); the query is
-/// capped at 128 chars by the provider.
+/// DeepSeek's standalone Search API (docs 2026-10, image search added
+/// 2026-12-25): POST /v1/tools/search, Bearer-authenticated with the same key
+/// as the chat API, backed by their in-house engine. Text results come back
+/// ranked (rerank_score); image results carry an `image` object with a
+/// temporary proxy URL (valid for 7 days) plus the original image URL.
 const DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
 /// Total budget for one DeepSeek Search API call — headers and body together.
 /// Normal answers take 0.3-0.6 s; the API occasionally sends the headers and
@@ -471,13 +472,19 @@ async fn deepseek_search_once(
     url: &str,
     query: &str,
     api_key: &str,
+    search_type: Option<&str>,
 ) -> DeepSeekAttempt {
     let q: String = query.chars().take(128).collect();
+    let body = if search_type == Some("image") {
+        serde_json::json!({ "type": "text_to_image", "query": q, "count": 8 })
+    } else {
+        serde_json::json!({ "query": q, "count": 8 })
+    };
     let resp = match client
         .post(url)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "query": q, "count": 8 }))
+        .json(&body)
         .send()
         .await
     {
@@ -518,12 +525,26 @@ async fn deepseek_search_once(
             if title.is_empty() && link.is_empty() {
                 continue;
             }
+            // Image search: `image.url` is a hosted proxy link that works in
+            // an <img> tag without an API key (expires after 7 days; the app
+            // caches the bytes locally). `originurl` is the source-site
+            // original, which may be hotlink-protected or unreachable.
+            let image = if search_type == Some("image") {
+                item["image"]["url"]
+                    .as_str()
+                    .or_else(|| item["image"]["originurl"].as_str())
+                    .or_else(|| item["image"]["thumbnail_url"].as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             results.push(SearchResultItem {
                 title,
                 snippet,
                 link,
-                image: None,
-                metadata: None,
+                image,
+                metadata: if search_type == Some("image") { Some(item["image"].clone()) } else { None },
             });
         }
     }
@@ -535,14 +556,17 @@ async fn deepseek_search_with(
     url: &str,
     query: &str,
     api_key: &str,
+    search_type: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
     let mut last_err: Option<Box<dyn Error + Send + Sync>> = None;
     for attempt in 0..2 {
-        let outcome =
-            tokio::time::timeout(timeout, deepseek_search_once(client, url, query, api_key))
-                .await
-                .unwrap_or_else(|_| DeepSeekAttempt::Retry("DeepSeek Search API timed out".into()));
+        let outcome = tokio::time::timeout(
+            timeout,
+            deepseek_search_once(client, url, query, api_key, search_type),
+        )
+        .await
+        .unwrap_or_else(|_| DeepSeekAttempt::Retry("DeepSeek Search API timed out".into()));
         match outcome {
             DeepSeekAttempt::Done(items) => return Ok(items),
             DeepSeekAttempt::Fail(e) => return Err(e),
@@ -562,12 +586,14 @@ async fn deepseek_search(
     client: &Client,
     query: &str,
     api_key: &str,
+    search_type: Option<&str>,
 ) -> Result<Vec<SearchResultItem>, Box<dyn Error + Send + Sync>> {
     deepseek_search_with(
         client,
         DEEPSEEK_SEARCH_URL,
         query,
         api_key,
+        search_type,
         DEEPSEEK_SEARCH_TIMEOUT,
     )
     .await
@@ -1013,9 +1039,94 @@ fn douban_request_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
+/// Normalized title key used to compare a localized title against a
+/// suggestion/search result: strip HTML tags, decode the common entities and
+/// keep only letters/digits/CJK, lowercased.
+fn cover_norm_title(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => clean.push(ch),
+            _ => {}
+        }
+    }
+    let clean = clean
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ");
+    clean
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 #[command]
-async fn douban_cover(title: String, _kind: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+async fn douban_cover(title: String, kind: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
     let q = urlencoding::encode(&title);
+    let is_short_drama = kind
+        .as_deref()
+        .map(|k| { let l = k.to_lowercase(); l.contains("short") || k.contains("短剧") })
+        .unwrap_or(false);
+    let headers = douban_request_headers();
+    // The public suggest endpoint returns structured JSON (title/img/url) and
+    // is far less rate-limited than the JS-rendered subject_search page. Use
+    // it first: it carries the poster URL directly and matches Chinese works
+    // (including many short dramas) that the movie/book search never shows.
+    let suggest_url = format!("https://movie.douban.com/j/subject_suggest?q={}", q);
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        state.direct_client.get(&suggest_url).headers(headers.clone()).send(),
+    ).await {
+        if resp.status().is_success() {
+            if let Ok(items) = resp.json::<Value>().await {
+                if let Some(arr) = items.as_array() {
+                    let qn = cover_norm_title(&title);
+                    let mut best: Option<(i32, String, String)> = None;
+                    for it in arr {
+                        let img = it.get("img").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if img.is_empty() { continue; }
+                        let t = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let sub = it.get("sub_title").and_then(|v| v.as_str()).unwrap_or("");
+                        let tn = cover_norm_title(t);
+                        let sn = cover_norm_title(sub);
+                        let mut score = 0;
+                        if !qn.is_empty() && tn == qn { score = 2; }
+                        else if !qn.is_empty() && (tn.starts_with(&qn) || tn.contains(&qn)) { score = 1; }
+                        else if !sn.is_empty() && sn == qn { score = 2; }
+                        else if !qn.is_empty() && !tn.is_empty() && tn.chars().count() >= 2 && qn.contains(&tn) { score = 1; }
+                        // Require a title connection: an unrelated suggestion
+                        // must not inject the wrong poster.
+                        if score == 0 { continue; }
+                        let url = it.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let replace = match &best {
+                            Some((bs, _, _)) => score > *bs,
+                            None => true,
+                        };
+                        if replace {
+                            best = Some((score, img.replace("\\/", "/"), url));
+                        }
+                    }
+                    if let Some((_, img, url)) = best {
+                        let body = serde_json::json!({ "ok": true, "url": url, "image": img, "source": "suggest" }).to_string();
+                        return Ok(body);
+                    }
+                    // Valid but empty suggest answer: for short dramas this
+                    // endpoint is the authoritative Douban lookup, so skip the
+                    // slow JS-rendered fallback pages (Bilibili runs next).
+                    if is_short_drama {
+                        return Ok(serde_json::json!({ "ok": false, "source": "suggest" }).to_string());
+                    }
+                }
+            }
+        }
+    }
     // Prefer movie search, then book
     let urls = vec![
         format!("https://movie.douban.com/subject_search?search_text={}&cat=1002", q),
@@ -1051,7 +1162,6 @@ async fn douban_cover(title: String, _kind: Option<String>, state: State<'_, App
         }
         None
     }
-    let headers = douban_request_headers();
     // 1) Fetch search page(s) using direct client (domestic)
     let mut subject_url: Option<String> = None;
     for u in urls {
@@ -1094,6 +1204,319 @@ async fn douban_cover(title: String, _kind: Option<String>, state: State<'_, App
         return Ok(body);
     }
     Ok(serde_json::json!({ "ok": false }).to_string())
+}
+
+fn bilibili_request_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"));
+    headers.insert(REFERER, HeaderValue::from_static("https://search.bilibili.com/"));
+    headers
+}
+
+fn bili_cn_number(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() { return None; }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return t.parse::<u32>().ok();
+    }
+    let val = |c: char| -> Option<u32> {
+        match c {
+            '零' => Some(0), '一' => Some(1), '二' => Some(2), '三' => Some(3), '四' => Some(4),
+            '五' => Some(5), '六' => Some(6), '七' => Some(7), '八' => Some(8), '九' => Some(9),
+            _ => None,
+        }
+    };
+    let chars: Vec<char> = t.chars().collect();
+    match chars.len() {
+        1 => if chars[0] == '十' { Some(10) } else { val(chars[0]) },
+        2 => {
+            if chars[0] == '十' { val(chars[1]).map(|v| 10 + v) }
+            else if chars[1] == '十' { val(chars[0]).map(|v| v * 10) }
+            else { None }
+        }
+        3 => {
+            if chars[1] == '十' {
+                let a = val(chars[0])?;
+                let b = val(chars[2])?;
+                Some(a * 10 + b)
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// (start_byte, end_byte, season_number) of a season marker in a normalized
+/// title: "污染者第三季" -> (9, 18, 3), "signalseason3" -> (6, 13, 3).
+/// Scans every 第 so episode markers after the season ("第3季第1集") don't
+/// hide the season marker.
+fn bili_season_info(norm: &str) -> Option<(usize, usize, u32)> {
+    let mut search_from = 0;
+    while let Some(rel) = norm[search_from..].find('第') {
+        let start = search_from + rel;
+        let after_idx = start + '第'.len_utf8();
+        let after = &norm[after_idx..];
+        if let Some(end_rel) = after.find('季') {
+            if let Some(n) = bili_cn_number(&after[..end_rel]) {
+                return Some((start, after_idx + end_rel + '季'.len_utf8(), n));
+            }
+        }
+        search_from = after_idx;
+        if search_from >= norm.len() { break; }
+    }
+    if let Some(start) = norm.rfind("season") {
+        let after_idx = start + "season".len();
+        let after = &norm[after_idx..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some((start, after_idx + digits.len(), n));
+            }
+        }
+    }
+    None
+}
+
+fn bili_strip_season(norm: &str) -> String {
+    match bili_season_info(norm) {
+        Some((start, end, _)) if end >= norm.len() => norm[..start].to_string(),
+        _ => norm.to_string(),
+    }
+}
+
+/// Pick a Bilibili video cover whose title matches the work. Bilibili mirrors
+/// many Douyin-native short dramas (often uploaded by the same creator), so
+/// the video cover is a usable keyless poster source for titles absent from
+/// TMDB/Douban/OMDb. Title relevance is required — unrelated trending videos
+/// must never win just because they rank first.
+fn pick_bilibili_cover(title: &str, payload: &Value) -> Option<Value> {
+    let results = payload.get("data")?.get("result")?.as_array()?;
+    let q = cover_norm_title(title);
+    if q.is_empty() { return None; }
+    let q_season = bili_season_info(&q).map(|(_, _, n)| n);
+    let q_base = bili_strip_season(&q);
+    let mut best: Option<(i64, Value)> = None;
+    for r in results {
+        let pic = r.get("pic").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if pic.is_empty() { continue; }
+        let raw_title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let rt = cover_norm_title(raw_title);
+        if rt.is_empty() { continue; }
+        let rt_season = bili_season_info(&rt).map(|(_, _, n)| n);
+        // An explicit different season must not stand in for the requested one.
+        if let (Some(a), Some(b)) = (q_season, rt_season) {
+            if a != b { continue; }
+        }
+        let mut score: i64 = if rt == q {
+            1000
+        } else if rt.starts_with(&q) {
+            900
+        } else if rt.contains(&q) {
+            800
+        } else if !q_base.is_empty() && q_base != q
+            && (rt == q_base || rt.starts_with(&q_base) || rt.contains(&q_base)) {
+            // The query names a season but this upload omits the season
+            // marker (e.g. a full-series upload): accept, below exact season
+            // matches.
+            450
+        } else {
+            continue;
+        };
+        for weak in ["解说", "影评", "reaction", "吐槽", "混剪"] {
+            if raw_title.contains(weak) { score -= 120; }
+        }
+        let play = r.get("play").and_then(|v| v.as_i64()).unwrap_or(0);
+        score += (play.min(2_000_000) / 20_000) as i64;
+        let image = if let Some(rest) = pic.strip_prefix("//") {
+            format!("https://{}", rest)
+        } else if let Some(rest) = pic.strip_prefix("http://") {
+            format!("https://{}", rest)
+        } else if pic.starts_with("https://") {
+            pic.to_string()
+        } else {
+            format!("https://{}", pic)
+        };
+        let url = r.get("arcurl").and_then(|v| v.as_str()).unwrap_or("");
+        let url = if let Some(rest) = url.strip_prefix("http://") {
+            format!("https://{}", rest)
+        } else { url.to_string() };
+        let author = r.get("author").and_then(|v| v.as_str()).unwrap_or("");
+        let mut display_title = String::new();
+        let mut in_tag = false;
+        for ch in raw_title.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => display_title.push(ch),
+                _ => {}
+            }
+        }
+        let candidate = serde_json::json!({
+            "ok": true,
+            "image": image,
+            "url": url,
+            "title": display_title.trim(),
+            "author": author,
+            "season": rt_season,
+            "source": "bilibili"
+        });
+        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+#[command]
+async fn bilibili_cover(title: String, kind: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+    let _ = kind;
+    let keyword = title
+        .chars()
+        .map(|c| if "《》「」『』\"'“”‘’".contains(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if keyword.is_empty() {
+        return Ok(serde_json::json!({ "ok": false, "error": "empty title" }).to_string());
+    }
+    let headers = bilibili_request_headers();
+    let client = &state.direct_client;
+    // The anonymous search endpoint requires a buvid3 fingerprint cookie even
+    // without login. Fetch a fresh one per lookup (cheap, no account needed).
+    let mut buvid3 = String::new();
+    let spi_fut = client
+        .get("https://api.bilibili.com/x/frontend/finger/spi")
+        .headers(headers.clone())
+        .send();
+    if let Ok(Ok(resp)) = tokio::time::timeout(std::time::Duration::from_secs(6), spi_fut).await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(b3) = v.get("data").and_then(|d| d.get("b_3")).and_then(|x| x.as_str()) {
+                    buvid3 = b3.to_string();
+                }
+            }
+        }
+    }
+    let url = format!(
+        "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={}",
+        urlencoding::encode(&keyword)
+    );
+    let mut req = client.get(&url).headers(headers);
+    if !buvid3.is_empty() {
+        req = req.header(reqwest::header::COOKIE, format!("buvid3={}", buvid3));
+    }
+    let resp = match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Ok(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+        Err(_) => return Ok(serde_json::json!({ "ok": false, "error": "timeout" }).to_string()),
+    };
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Ok(serde_json::json!({ "ok": false, "status": status }).to_string());
+    }
+    let payload: Value = match resp.json::<Value>().await {
+        Ok(v) => v,
+        Err(e) => return Ok(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+    };
+    let code = payload.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if code != 0 {
+        let message = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        return Ok(serde_json::json!({ "ok": false, "code": code, "error": message }).to_string());
+    }
+    if let Some(found) = pick_bilibili_cover(&keyword, &payload) {
+        return Ok(found.to_string());
+    }
+    Ok(serde_json::json!({ "ok": false }).to_string())
+}
+
+fn bing_request_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, USER_AGENT};
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+    headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"));
+    headers
+}
+
+/// Bing image results embed one JSON object per hit in the `m` attribute of
+/// `<a class="iusc">`, with murl (original image), turl (thumbnail), purl
+/// (source page), t (title) and desc. Decoding the attribute is normally done
+/// by the HTML parser; the explicit replacement keeps malformed/double-escaped
+/// payloads usable.
+fn decode_bing_entities(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_bing_images(body: &str) -> Vec<SearchResultItem> {
+    let document = scraper::Html::parse_document(body);
+    let Ok(selector) = scraper::Selector::parse("a.iusc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for el in document.select(&selector) {
+        let Some(raw) = el.value().attr("m") else { continue };
+        let decoded = decode_bing_entities(raw);
+        let Ok(v) = serde_json::from_str::<Value>(&decoded) else { continue };
+        let murl = v.get("murl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let turl = v.get("turl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let image = if murl.starts_with("http") { murl } else { turl };
+        if image.is_empty() || !seen.insert(image.clone()) {
+            continue;
+        }
+        out.push(SearchResultItem {
+            title: v.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            snippet: v.get("desc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            link: v.get("purl").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            image: Some(image),
+            metadata: Some(v),
+        });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Keyless image-search fallback. Bing's image endpoint answers without an API
+/// key and is reachable from mainland China; it covers titles that no poster
+/// database indexes (short dramas, games, audio dramas, ...). Paid engines
+/// still run first because their relevance is better.
+#[command]
+async fn bing_image_search(
+    query: String,
+    config: Option<FetchPageConfig>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok("[]".to_string());
+    }
+    let url = format!(
+        "https://cn.bing.com/images/search?q={}&form=HDRSC2&first=1",
+        urlencoding::encode(q)
+    );
+    let local = config.and_then(|c| client_with_proxy(c.proxy_url, c.use_system_proxy));
+    let client = local.as_ref().unwrap_or(&state.direct_client);
+    let fut = client.get(&url).headers(bing_request_headers()).send();
+    let resp = match tokio::time::timeout(std::time::Duration::from_secs(12), fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err("Bing image search timed out".to_string()),
+    };
+    if !resp.status().is_success() {
+        return Err(format!("Bing image search HTTP {}", resp.status()));
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let items = parse_bing_images(&body);
+    serde_json::to_string(&items).map_err(|e| e.to_string())
 }
 
 #[command]
@@ -1289,15 +1712,16 @@ async fn web_search(query: String, config: SearchConfig, state: State<'_, AppSta
             }
         },
         "deepseek" => {
-            if search_type == Some("image") {
-                // The Search API is text-only; poster lookups fall through.
-                Ok(Vec::new())
-            } else if api_keys.is_empty() {
-                duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
+            if api_keys.is_empty() {
+                if search_type == Some("image") {
+                    Ok(Vec::new())
+                } else {
+                    duckduckgo_search(client, &query, &state.ddg_html).await.map_err(|e| e.to_string())
+                }
             } else {
                 search_with_key_rotation(api_keys.clone(), |key| {
                     let q = query.as_str();
-                    async move { deepseek_search(client, q, &key).await.map_err(|e| e.to_string()) }
+                    async move { deepseek_search(client, q, &key, search_type).await.map_err(|e| e.to_string()) }
                 }).await
             }
         },
@@ -1376,7 +1800,7 @@ async fn test_search_provider(config: SearchConfig, state: State<'_, AppState>) 
         },
         "deepseek" => {
             if let Some(key) = &config.api_key {
-                deepseek_search(client, q, key).await
+                deepseek_search(client, q, key, Some("text")).await
             } else { Err("Missing DeepSeek API Key".into()) }
         },
         _ => Err("Unsupported search provider".into()),
@@ -2719,6 +3143,8 @@ pub fn run() {
             ai_tts,
             wiki_pageimages,
             douban_cover,
+            bilibili_cover,
+            bing_image_search,
             fetch_og_image,
             test_proxy,
             test_search_provider,

@@ -230,6 +230,34 @@ export const MediaCard: React.FC<MediaCardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imgSrc]);
 
+  // Cards whose poster was never resolved (for example AI-only short dramas
+  // added before a keyless cover source existed) self-heal once per cooldown
+  // instead of sitting on the fallback black card until a manual refresh.
+  // Only collection cards do this: search results are already hydrated by the
+  // search page, so this avoids duplicate lookups on the same title.
+  useEffect(() => {
+    if (variant !== 'collection' || item.isCollection || item.customPosterUrl) return;
+    if (!isPlaceholderPosterUrl(item.posterUrl) || !item.title) return;
+    let cancelled = false;
+    const delay = 600 + Math.min(index, 8) * 220;
+    const timer = setTimeout(async () => {
+      try {
+        const alt = await resolvePosterRetry(item);
+        if (cancelled || !alt) return;
+        const ok = await cachePoster(item.id, alt);
+        const uri = ok ? await getLocalPoster(item.id) : null;
+        if (cancelled) return;
+        updateItem(item.id, {
+          posterUrl: alt,
+          posterFailedAt: undefined,
+          ...(uri ? { posterLocalAt: Date.now() } : { posterLocalAt: undefined })
+        });
+      } catch {}
+    }, delay);
+    return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.id, item.posterUrl, item.customPosterUrl, variant]);
+
   // Recovery ladder for a broken poster (missing image, dead host, censored
   // network, or an all-black frame): local cache → backend proxy download of
   // the current URL → re-search an alternative via TMDB/OMDb/image search.

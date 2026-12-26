@@ -61,9 +61,11 @@ export const fetchCover = async (item: MediaItem): Promise<string | undefined> =
 
 const fetchMovieCover = async (item: MediaItem): Promise<string | undefined> => {
     const s = useAIStore.getState();
-    if (s.enableTmdb) {
-        const tmdbType: 'movie' | 'tv' =
-            item.type === MediaType.TV_SERIES || item.type === MediaType.SHORT_DRAMA ? 'tv' : 'movie';
+    // Short dramas are almost absent from TMDB and a loose tv search can pick
+    // an unrelated show's poster; fetchPosterFromSearch handles them through
+    // the Douban/Bilibili cover chain instead.
+    if (s.enableTmdb && item.type !== MediaType.SHORT_DRAMA) {
+        const tmdbType: 'movie' | 'tv' = item.type === MediaType.TV_SERIES ? 'tv' : 'movie';
         const year = (item.releaseDate || '').trim().slice(0, 4);
         const candidates = await searchTMDB(item.title, tmdbType, tmdbLanguageForItem(item));
         const best = (year && /^\d{4}$/.test(year))
@@ -73,7 +75,10 @@ const fetchMovieCover = async (item: MediaItem): Promise<string | undefined> => 
         if (poster) return poster;
     }
     {
-        const res = await fetchPosterFromSearch(item.title, item.releaseDate?.split('-')[0] || '', 'movie');
+        // Pass the real media type: fetchPosterFromSearch has type-specific
+        // sources (short drama → Bilibili, music → iTunes, ...). Hardcoding
+        // 'movie' here skipped those and broke background covers on add.
+        const res = await fetchPosterFromSearch(item.title, item.releaseDate?.split('-')[0] || '', item.type);
         return res?.picked;
     }
 };
