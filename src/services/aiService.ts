@@ -1,4 +1,4 @@
-import { searchTMDB, getTMDBDetails, getTMDBPosterUrl, tmdbLanguageFromUI, tmdbLanguageFromQuery, tmdbLanguageForItem, detectQueryLang, parseSeasonSuffix, getTMDBSeasonPoster } from './tmdbService';
+import { searchTMDB, getTMDBDetails, getTMDBPosterUrl, tmdbLanguageFromUI, tmdbLanguageFromQuery, tmdbLanguageForItem, detectQueryLang, parseSeasonSuffix, getTMDBSeasonPoster, getTMDBSeasonDetails } from './tmdbService';
 import { searchBangumi } from './bangumiService';
 import { usePluginStore } from '../store/usePluginStore';
 import { PluginExecutor } from './pluginService';
@@ -14,6 +14,7 @@ import { buildUpdatePatch, UpdateCandidate, SafeUpdate } from './updateGuard';
 import { getWikiContext } from './wikiService';
 import { getLearnedAlias } from './learnedAlias';
 import { getCachedRewrite, cacheRewrite, parseRewriteTerms } from './queryRewrite';
+import { normalizeSearchQuery } from './seasonSuffix';
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from 'react-toastify';
 
@@ -158,6 +159,9 @@ const fetchWithTimeout = async (input: RequestInfo | URL, init: RequestInit & { 
 // best-effort accelerator: a slow model must not hold the whole search
 // hostage past the main AI round's own latency.
 const REWRITE_TIMEOUT_MS = 4000;
+// Hard bound for the underlying request: the UI stops waiting after
+// REWRITE_TIMEOUT_MS, but a late answer is cached so the next search benefits.
+const REWRITE_REQUEST_TIMEOUT_MS = 15000;
 // How long a lookup keeps waiting for fallback search engines once the
 // requested engine has already answered with results. The fallbacks only add
 // candidates; a blocked or slow DuckDuckGo used to add its whole timeout to
@@ -415,16 +419,32 @@ const fetchPosterFromTMDB = async (title: string, year: string, type: string): P
         : null;
     if (!kind) return undefined;
     try {
-        // Search the season-stripped base title: TMDB search neither matches
-        // "终极名单 第二季"-style queries reliably nor carries per-season entries.
-        const { base, season } = parseSeasonSuffix(title);
+        // Search the season-stripped base title for TV: TMDB search neither
+        // matches "终极名单 第二季"-style queries reliably nor carries
+        // per-season entries. Movie titles keep their "Part 2" suffix — it is
+        // part of the film's name, not a season.
+        const parsedSeason = kind === 'tv'
+            ? parseSeasonSuffix(title)
+            : { base: normalizeSearchQuery(title, MediaType.MOVIE).base || title, season: null };
+        const base = parsedSeason.base;
+        const season = parsedSeason.season;
         // Localize by the title's language, not the UI's — an English title
         // under a Chinese UI should still get the English artwork.
         const results = await searchTMDB(base, kind, tmdbLanguageFromQuery(base));
         if (!Array.isArray(results) || results.length === 0) return undefined;
         const yNum = /^\d{4}$/.test(String(year || '')) ? parseInt(String(year), 10) : null;
+        const normKey = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+        const qb = normKey(base);
         let best: any = undefined;
-        if (yNum !== null) {
+        if (kind === 'tv' && season != null) {
+            // The release year of a season-suffixed item is the season's
+            // premiere year, not the show's first-air year. Prefer the show
+            // whose title equals the base title ("Signal", not "Anonymous
+            // Signal" 2025 or "Heart Signal").
+            best = results.find((r: any) => [r.name, r.title, r.original_name, r.original_title]
+                .some((v: any) => normKey(v) === qb)) || undefined;
+        }
+        if (!best && yNum !== null) {
             // Release year within ±1 (streaming dates often shift by a year).
             best = results.find((r: any) => {
                 const d = String(r.release_date || r.first_air_date || '');
@@ -433,9 +453,7 @@ const fetchPosterFromTMDB = async (title: string, year: string, type: string): P
             });
         }
         if (!best) {
-            const normKey = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
             const qn = normKey(title);
-            const qb = normKey(base);
             best = results.find((r: any) => normKey(r.title || r.name) === qn)
                 || results.find((r: any) => normKey(r.title || r.name) === qb)
                 || results[0];
@@ -515,11 +533,39 @@ export const sanitizeSearchQuery = (raw: string): string => {
     return q;
 };
 
+// Edit distance over normalized titles, used to require a high-confidence
+// match before a rewritten candidate may replace the main AI round.
+const titleEditDistance = (a: string, b: string): number => {
+    const m = a.length, n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    let prev = Array.from({ length: n + 1 }, (_, j) => j);
+    for (let i = 1; i <= m; i++) {
+        const cur = [i];
+        for (let j = 1; j <= n; j++) {
+            cur[j] = Math.min(
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+            );
+        }
+        prev = cur;
+    }
+    return prev[n];
+};
+const titleSimilarity = (a: string, b: string): number => {
+    if (a === b) return 1;
+    const maxLen = Math.max(a.length, b.length);
+    if (!maxLen) return 1;
+    return 1 - titleEditDistance(a, b) / maxLen;
+};
+
 const performClientSideSearchInner = async (
     query: string,
     force: boolean = false,
     preferredType?: MediaType | 'All',
-    fastMode: boolean = false
+    fastMode: boolean = false,
+    failureTracker?: { failed: boolean }
 ): Promise<string> => {
     const {
         enableSearch,
@@ -634,8 +680,19 @@ const performClientSideSearchInner = async (
         // already intent-rich, and every extra variant is another network
         // round-trip (real-world case: 16 engine requests / 40s+ per search).
         if (effType !== 'All' && !fastMode) {
-            const typeHint = englishTypeTerm(effType);
-            if (typeHint) qList.push(`${base} ${typeHint}`);
+            const typeHint = effType === MediaType.SHORT_DRAMA
+                ? (isChinese ? '短剧' : 'short drama')
+                : englishTypeTerm(effType);
+            if (typeHint && !base.toLowerCase().includes(typeHint.toLowerCase())) {
+                qList.push(`${base} ${typeHint}`);
+            }
+        }
+        // Short dramas live mostly in scattered web sources, not TMDB/Bangumi:
+        // one extra descriptive query improves recall of cast/episode/platform pages.
+        if (effType === MediaType.SHORT_DRAMA && !fastMode) {
+            qList.push(isChinese
+                ? `${base} 短剧 全集 演员 剧情 播出平台`
+                : `${base} short drama full episodes cast plot platform`);
         }
         
         // Precision queries disabled to save quota
@@ -680,7 +737,9 @@ const performClientSideSearchInner = async (
                 if (effType === MediaType.BOOK) return isChinese ? ['小说', '书', '书籍'] : ['novel', 'book'];
                 if (effType === MediaType.COMIC) return isChinese ? ['漫画', '番剧'] : ['comic', 'manga', 'anime'];
                 if (effType === MediaType.MUSIC) return isChinese ? ['专辑', '音乐', '原声', 'ost'] : ['album', 'music', 'soundtrack', 'ost'];
-                if (effType === MediaType.SHORT_DRAMA) return isChinese ? ['短剧'] : ['short drama'];
+                if (effType === MediaType.SHORT_DRAMA) return isChinese
+                    ? ['短剧', '微短剧', '短剧集']
+                    : ['short drama', 'mini drama', 'micro drama', 'vertical drama'];
                 return allKeywords;
             })();
             const matchesKeyword = (effType === 'All' ? allKeywords : typeKeywords).some(k => text.includes(k));
@@ -769,6 +828,7 @@ const performClientSideSearchInner = async (
                         // skipped the request because the endpoint is blocking
                         // this IP, so that call ends on its first attempt too.
                         if (i === 1 || /rate-limited/i.test(errStr)) {
+                          if (failureTracker) failureTracker.failed = true;
                           try {
                             useAIStore.getState().appendLog({
                               id: uuidv4(),
@@ -805,7 +865,10 @@ const performClientSideSearchInner = async (
                     });
                   } catch (e) { console.warn("Log append failed", e); }
 
-                  if (!resultStr) return [];
+                  if (!resultStr) {
+                    if (failureTracker) failureTracker.failed = true;
+                    return [];
+                  }
                   try {
                     const arr = JSON.parse(resultStr);
                     if (Array.isArray(arr)) {
@@ -813,6 +876,7 @@ const performClientSideSearchInner = async (
                       return arr;
                     }
                   } catch (e) { console.warn("JSON parse failed", e); }
+                  if (failureTracker) failureTracker.failed = true;
                   return [];
                 };
 
@@ -927,7 +991,10 @@ const performClientSideSearchInner = async (
                              const arr = JSON.parse(resultStr);
                              if (Array.isArray(arr)) return arr;
                         }
-                    } catch (e) { console.warn("DDG fallback failed", e); }
+                    } catch (e) {
+                        console.warn("DDG fallback failed", e);
+                        if (failureTracker) failureTracker.failed = true;
+                    }
                     return [];
                 });
 
@@ -964,6 +1031,7 @@ const performClientSideSearchInner = async (
 
             } catch (tauriError) {
                 console.error("Tauri search failed:", tauriError);
+                if (failureTracker) failureTracker.failed = true;
                 showQuotaError(String(tauriError || ''));
                 try {
                     useAIStore.getState().appendLog({
@@ -1327,27 +1395,73 @@ const performClientSideSearchInner = async (
         
     } catch (e) {
         console.warn("Search failed", e);
+        if (failureTracker) failureTracker.failed = true;
     }
     return "";
 };
 
-// Engine health circuit: consecutive unusable engine lookups (empty result or
-// transport failure) open a short circuit, so the AI tool loop stops hammering
-// a dead or rate-limited engine. Measured on the real app: a single search ran
-// 16 engine requests and burned 40s+ retrying one unreachable endpoint.
-let engineFailureStreak = 0;
-let engineCircuitUntil = 0;
-const ENGINE_CIRCUIT_FAILURES = 2;
-const ENGINE_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1000;
+// Engine health circuit: consecutive failed engine lookups open a short
+// circuit so the AI tool loop stops hammering a dead or rate-limited engine.
+// The circuit is scoped per purpose + search provider: a background update
+// check failing on one engine must not block manual searches, and a failed
+// provider must not block a configured fallback engine. Legitimate empty
+// results (a working engine that simply matched nothing) do not count.
+export type EngineCircuitScope = 'search' | 'update';
+interface EngineCircuitBucket {
+    failures: number;
+    lastFailureAt: number;
+    until: number;
+    provider: string;
+}
+const engineCircuits = new Map<string, EngineCircuitBucket>();
+const ENGINE_CIRCUIT_FAILURES = 3;
+const ENGINE_CIRCUIT_WINDOW_MS = 2 * 60 * 1000;
+const ENGINE_CIRCUIT_COOLDOWN_MS = 2 * 60 * 1000;
 
-export const resetEngineCircuit = (): void => {
-    engineFailureStreak = 0;
-    engineCircuitUntil = 0;
+const currentSearchProvider = (): string => String(useAIStore.getState().searchProvider || 'duckduckgo');
+const engineCircuitKey = (scope: EngineCircuitScope, provider: string = currentSearchProvider()): string =>
+    `${scope}:${provider}`;
+
+export interface EngineCircuitInfo {
+    open: boolean;
+    until: number;
+    scope: EngineCircuitScope;
+    provider: string;
+}
+
+export const getEngineCircuitInfo = (scope: EngineCircuitScope = 'search'): EngineCircuitInfo => {
+    const provider = currentSearchProvider();
+    const bucket = engineCircuits.get(engineCircuitKey(scope, provider));
+    const now = Date.now();
+    return { open: !!bucket && bucket.until > now, until: bucket?.until || 0, scope, provider };
 };
 
-// Feeds one lookup outcome to the circuit: a usable result closes it, an
-// unusable one counts toward opening it.
-const noteEngineResult = (res: string): void => {
+export const resetEngineCircuit = (): void => {
+    engineCircuits.clear();
+};
+
+const logCircuitSkip = (query: string, scope: EngineCircuitScope, info: EngineCircuitInfo): void => {
+    try {
+        useAIStore.getState().appendLog({
+            id: uuidv4(),
+            ts: Date.now(),
+            channel: 'search',
+            provider: info.provider,
+            query,
+            request: { scope, circuit: 'open' },
+            response: { skipped: 'circuit-open', until: info.until },
+            durationMs: 0,
+            searchType: 'text'
+        });
+    } catch {}
+};
+
+// Feeds one lookup outcome to the circuit. A usable result closes the bucket;
+// a transport/engine failure counts toward opening it. An empty-but-successful
+// lookup is neutral (not evidence the engine is down).
+const noteEngineResult = (res: string, failed: boolean = false, scope: EngineCircuitScope = 'search'): void => {
+    const provider = currentSearchProvider();
+    const key = engineCircuitKey(scope, provider);
     const usable = (() => {
         try {
             const arr = JSON.parse(res);
@@ -1357,30 +1471,57 @@ const noteEngineResult = (res: string): void => {
         }
     })();
     if (usable) {
-        engineFailureStreak = 0;
-    } else {
-        engineFailureStreak += 1;
-        if (engineFailureStreak >= ENGINE_CIRCUIT_FAILURES) {
-            engineCircuitUntil = Date.now() + ENGINE_CIRCUIT_COOLDOWN_MS;
-            engineFailureStreak = 0;
-        }
+        engineCircuits.delete(key);
+        return;
     }
+    if (!failed) return;
+    const now = Date.now();
+    const bucket = engineCircuits.get(key) || { failures: 0, lastFailureAt: 0, until: 0, provider };
+    if (bucket.until > now) return;
+    bucket.provider = provider;
+    bucket.failures = (now - bucket.lastFailureAt <= ENGINE_CIRCUIT_WINDOW_MS ? bucket.failures : 0) + 1;
+    bucket.lastFailureAt = now;
+    if (bucket.failures >= ENGINE_CIRCUIT_FAILURES) {
+        bucket.until = now + ENGINE_CIRCUIT_COOLDOWN_MS;
+        bucket.failures = 0;
+        try {
+            useAIStore.getState().appendLog({
+                id: uuidv4(),
+                ts: now,
+                channel: 'search',
+                provider,
+                query: '',
+                request: { scope, event: 'circuit-open' },
+                response: { circuitOpen: true, until: bucket.until },
+                durationMs: 0,
+                searchType: 'text'
+            });
+        } catch {}
+    }
+    engineCircuits.set(key, bucket);
 };
 
 export const performClientSideSearch = async (
     query: string,
     force: boolean = false,
     preferredType?: MediaType | 'All',
-    fastMode: boolean = false
+    fastMode: boolean = false,
+    scope: EngineCircuitScope = 'search'
 ): Promise<string> => {
-    if (Date.now() < engineCircuitUntil) return "";
+    const circuit = getEngineCircuitInfo(scope);
+    if (circuit.open) {
+        logCircuitSkip(query, scope, circuit);
+        return "";
+    }
+    const tracker = { failed: false };
     let res = "";
     try {
-        res = await performClientSideSearchInner(query, force, preferredType, fastMode);
+        res = await performClientSideSearchInner(query, force, preferredType, fastMode, tracker);
     } catch {
         res = "";
+        tracker.failed = true;
     }
-    noteEngineResult(res);
+    noteEngineResult(res, tracker.failed, scope);
     return res;
 };
 
@@ -1390,13 +1531,24 @@ export const performClientSideSearch = async (
  * (searchMedia starts it before knowing whether its AI round will happen).
  * Whoever consumes the result calls `noteEngineResult` with it.
  */
-const prefetchEngineContext = async (query: string, preferredType?: MediaType | 'All'): Promise<string> => {
-    if (Date.now() < engineCircuitUntil) return "";
-    try {
-        return await performClientSideSearchInner(query, true, preferredType, false);
-    } catch {
-        return "";
+const prefetchEngineContext = async (
+    query: string,
+    preferredType?: MediaType | 'All'
+): Promise<{ text: string; failed: boolean }> => {
+    const circuit = getEngineCircuitInfo('search');
+    if (circuit.open) {
+        logCircuitSkip(query, 'search', circuit);
+        return { text: "", failed: false };
     }
+    const tracker = { failed: false };
+    let text = "";
+    try {
+        text = await performClientSideSearchInner(query, true, preferredType, false, tracker);
+    } catch {
+        text = "";
+        tracker.failed = true;
+    }
+    return { text, failed: tracker.failed };
 };
 
 export const clearSearchCache = async (): Promise<boolean> => {
@@ -1767,7 +1919,7 @@ export const canUseNativeSearch = (forceSearch: boolean = false): boolean => {
     return getModelCapabilities(s.provider, s.model).nativeSearch;
 };
 
-export const callAI = async (messages: any[], temperature: number = 0.7, options: { forceSearch?: boolean; disableSearch?: boolean; maxTokens?: number | 'auto'; reasoningEffort?: ReasoningLevel; configOverride?: { baseURL?: string; apiKey?: string; model?: string; provider?: AIProvider } } = {}): Promise<string> => {
+export const callAI = async (messages: any[], temperature: number = 0.7, options: { forceSearch?: boolean; disableSearch?: boolean; maxTokens?: number | 'auto'; reasoningEffort?: ReasoningLevel; engineCircuitScope?: EngineCircuitScope; requestTimeoutMs?: number; configOverride?: { baseURL?: string; apiKey?: string; model?: string; provider?: AIProvider } } = {}): Promise<string> => {
     const state = useAIStore.getState();
     const { 
         provider,
@@ -1788,6 +1940,7 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
     } = state;
 
     const override = options.configOverride || {};
+    const circuitScope: EngineCircuitScope = options.engineCircuitScope || 'search';
     const effProvider: AIProvider = (override.provider as AIProvider) ?? (provider as AIProvider);
     const baseURL = override.baseURL ?? storeBaseURL;
     const model = override.model ?? storeModel;
@@ -1854,7 +2007,7 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
     }
 
     // Abstract the "completion" call
-    const createCompletion = async (msgs: any[], tools: any[], baseURLOverride?: string, apiKeyOverride?: string, extraBody?: Record<string, any>, toolChoice?: any) => {
+    const createCompletion = async (msgs: any[], tools: any[], baseURLOverride?: string, apiKeyOverride?: string, extraBody?: Record<string, any>, toolChoice?: any, timeoutMs?: number) => {
         const effBaseURL = (baseURLOverride || finalBaseURL || '').trim();
         const effApiKey = apiKeyOverride || apiKey;
         
@@ -1868,12 +2021,17 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                 use_system_proxy: useSystemProxy
             };
             // Call Rust
+            // Tauri command arguments are camelCase on the JS side
+            // (toolChoice/extraBody); snake_case keys are silently ignored for
+            // Option<Value> params, dropping reasoning_effort/max_tokens and
+            // the forced web_search tool choice.
             const resultJson = await invoke<string>("ai_chat", {
                 messages: msgs,
                 temperature: effTemperature,
                 tools: tools.length > 0 ? tools : undefined,
-                tool_choice: toolChoice,
-                extra_body: extraBody || {},
+                toolChoice,
+                extraBody: extraBody || {},
+                ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
                 config: rustConfig
             });
             
@@ -1970,6 +2128,10 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
 
                 while (turnCount <= MAX_SEARCH_ROUNDS) {
                     let completion;
+                    // What was actually sent alongside the messages (reasoning
+                    // effort, max_tokens, native-search flags). Logged so the
+                    // effective request can be verified from ai_io.jsonl.
+                    let lastExtraBody: Record<string, any> = {};
                     const startTs = performance.now();
                     
                     // Retry logic with Semaphore and Exponential Backoff (Per Key)
@@ -2009,7 +2171,8 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                                      maxTokens: effMaxTokens,
                                      nativeSearch: nativeActive
                                  });
-                                 completion = await createCompletion(currentMessages, effTools, webBaseURLOverride, currentKey, extraBody, effToolChoice);
+                                 lastExtraBody = extraBody;
+                                 completion = await createCompletion(currentMessages, effTools, webBaseURLOverride, currentKey, extraBody, effToolChoice, options.requestTimeoutMs);
                             } finally {
                                 apiLimiter.release();
                             }
@@ -2100,7 +2263,7 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                                     provider: effProvider,
                                     model,
                                     baseURL: finalBaseURL,
-                                    request: { messages: currentMessages, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort },
+                                    request: { messages: currentMessages, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort, extraBody: lastExtraBody },
                                     response: { error: String(apiError?.message || apiError), status: typeof status === 'number' ? status : undefined },
                                     durationMs: Math.round(performance.now() - startTs)
                                 });
@@ -2141,11 +2304,20 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                             provider: effProvider,
                             model,
                             baseURL: finalBaseURL,
-                            request: { messages: currentMessages, temperature, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort },
+                            request: { messages: currentMessages, temperature, tools: effTools, reasoning: options.reasoningEffort ?? reasoningEffort, extraBody: lastExtraBody },
                             response: completion,
                             durationMs: Math.round(performance.now() - startTs)
                         });
                     } catch {}
+
+                    // Explicit outage message when the engine cool-down skipped
+                    // the lookup — the model must not read a blocked search as
+                    // "this work does not exist".
+                    const circuitUnavailableContent = (): string | null => {
+                        const info = getEngineCircuitInfo(circuitScope);
+                        if (!info.open) return null;
+                        return `Web search is temporarily unavailable (provider "${info.provider}" is in cool-down until ${new Date(info.until).toLocaleTimeString()}). Treat this as a search outage, not as evidence that the work does not exist; do not invent recent releases or air dates from memory.`;
+                    };
 
                     // If the model wants to call a tool
                     const toolCalls = (message && (message.tool_calls || (message.function_call ? [{ type: 'function', id: 'fn', function: message.function_call }] : []))) || [];
@@ -2165,7 +2337,11 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                                 if (!q) return { content: "Error: No query provided.", executed: false };
                                 // Execute search (forced when the caller asked for it
                                 // even though the global search toggle is off).
-                                const results = await performClientSideSearch(q, !!options.forceSearch, undefined, true);
+                                const results = await performClientSideSearch(q, !!options.forceSearch, undefined, true, circuitScope);
+                                if (!results) {
+                                    const outage = circuitUnavailableContent();
+                                    if (outage) return { content: outage, executed: true };
+                                }
                                 return { content: results || "No relevant search results found.", executed: true };
                             } catch (e) {
                                 return { content: "Error: Invalid arguments.", executed: false };
@@ -2210,8 +2386,9 @@ export const callAI = async (messages: any[], temperature: number = 0.7, options
                                 if (seenQueries.has(c.query)) continue;
                                 seenQueries.add(c.query);
                                 let r = "";
-                                try { r = await performClientSideSearch(c.query, !!options.forceSearch, undefined, true); } catch {}
-                                parts.push(`[web_search "${c.query}"]\n${r || "No relevant search results found."}`);
+                                try { r = await performClientSideSearch(c.query, !!options.forceSearch, undefined, true, circuitScope); } catch {}
+                                const outage = r ? null : circuitUnavailableContent();
+                                parts.push(`[web_search "${c.query}"]\n${r || outage || "No relevant search results found."}`);
                             }
                             currentMessages.push({
                                 role: "user",
@@ -2476,9 +2653,9 @@ export const callAIStream = async (
                     await invoke('ai_chat_stream', {
                         messages,
                         temperature: effTemperature,
-                        extra_body: maxTokens ? { max_tokens: maxTokens, ...reasoningExtras } : reasoningExtras,
+                        extraBody: maxTokens ? { max_tokens: maxTokens, ...reasoningExtras } : reasoningExtras,
                         config: rustConfig,
-                        on_event: channel
+                        onEvent: channel
                     });
                     if (!full) throw new Error(streamError || 'empty-ai-response');
                     logStreamSuccess(full);
@@ -2572,6 +2749,10 @@ export const searchMedia = async (
 ): Promise<MediaItem[]> => {
   const q = query.trim();
   if (!q) return [];
+  // Normalized structured-source view of the query (base title, season, year).
+  // The raw query is still tried first; `base` is only a fallback for queries
+  // like "signal 2026" / "signal 第2季 第7集" that TMDB cannot match literally.
+  const normQuery = normalizeSearchQuery(q, type);
 
   const diagEnabled = useAIStore.getState().enableSearchDiagnostics;
   const diagStartEpoch = Date.now();
@@ -2661,7 +2842,13 @@ export const searchMedia = async (
   // v4: AI suggestions survive the relevance gate and engine expansion is trimmed (short-fragment containment demoted,
   // confirmed rewrite/alias matches boosted) — pre-v3 entries can pin the old
   // junk ("AOS" → 12 Portuguese films) for the full TTL.
-  const cacheKey = `media_tracker_search_v4_${langKey}_${type || 'All'}_${q.toLowerCase()}`;
+  // v5 invalidates results cached by earlier builds where reasoning/max_tokens
+  // never reached the API and season-title queries returned AI-only guesses.
+  // v6: All-tab results keep same-title works of different types separate
+  // (novel vs TV adaptation) and apply type-diverse top-12 selection.
+  // v7: category/type words and complete-edition modifiers are stripped from
+  // structured queries; All results use type-hint tie-breaking and series expansion.
+  const cacheKey = `media_tracker_search_v7_${langKey}_${type || 'All'}_${q.toLowerCase()}`;
   const cacheTsKey = `${cacheKey}_ts`;
   const cacheStepT0 = performance.now();
   try {
@@ -2717,20 +2904,53 @@ export const searchMedia = async (
     }
   };
 
+  const bangumiSubjectType = (() => {
+    if (type === MediaType.BOOK || type === MediaType.COMIC) return 1;
+    if (type === MediaType.TV_SERIES) return 2;
+    if (type === MediaType.MUSIC) return 3;
+    // Bangumi type 6 = real-action (TV/movie/short drama).
+    if (type === MediaType.MOVIE || type === MediaType.SHORT_DRAMA) return 6;
+    return undefined;
+  })();
   const bangumiPromise = enableBangumi
     ? timed(
         'Bangumi 搜索',
         'bangumi',
         async () => {
-          let bType = undefined;
-          if (type === MediaType.BOOK) bType = 1;
-          if (type === MediaType.TV_SERIES) bType = 2;
-          // Bangumi files comics under its book category; querying the anime
-          // category (2) returned anime adaptations that the final COMIC
-          // filter then dropped —漫画 searches never surfaced any results.
-          if (type === MediaType.COMIC) bType = 1;
-          if (type === MediaType.MUSIC) bType = 3;
-          return await searchBangumi(q, bType);
+          const queries: string[] = [];
+          const seenQueries = new Set<string>();
+          const addQuery = (v?: string) => {
+            const str = String(v || '').trim();
+            const key = str.toLowerCase();
+            if (!str || seenQueries.has(key)) return;
+            seenQueries.add(key);
+            queries.push(str);
+          };
+          addQuery(q);
+          addQuery(normQuery.base);
+          // Multi-token normalized queries ("三体 死神永生") often match the
+          // specific volume title better via the distinctive token.
+          const tokens = String(normQuery.base || '').split(/[\s,，、;；]+/).map(s => s.trim()).filter(Boolean);
+          if (tokens.length > 1) {
+            const distinctive = [...tokens].sort((a, b) => b.length - a.length)[0];
+            if (distinctive && distinctive.length >= 2) addQuery(distinctive);
+          }
+          const lists = await Promise.all(queries.slice(0, 3).map(qv =>
+            searchBangumi(qv, bangumiSubjectType).catch(() => [] as any[])
+          ));
+          const seenIds = new Set<number>();
+          const merged: any[] = [];
+          for (const list of lists) {
+            for (const item of (list || [])) {
+              const id = item?.id;
+              if (typeof id === 'number') {
+                if (seenIds.has(id)) continue;
+                seenIds.add(id);
+              }
+              merged.push(item);
+            }
+          }
+          return merged;
         },
         []
       )
@@ -2750,6 +2970,7 @@ export const searchMedia = async (
         if (!type || type === 'All' || type === MediaType.MOVIE || type === MediaType.TV_SERIES) {
           const t = (type === MediaType.MOVIE) ? 'movie' : (type === MediaType.TV_SERIES) ? 'tv' : 'multi';
           learnedAliasTitle = getLearnedAlias(q);
+          let directResults: any[];
           if (learnedAliasTitle && learnedAliasTitle.toLowerCase() !== q.toLowerCase()) {
             const [primary, aliasRes] = await Promise.all([
               searchTMDB(q, t as any, tmdbLanguageFromQuery(q)),
@@ -2757,9 +2978,79 @@ export const searchMedia = async (
             ]);
             // Alias first: baseUnique dedupe keeps the first occurrence, so
             // the human-confirmed title wins ties against the raw query.
-            return [...aliasRes, ...primary];
+            directResults = [...aliasRes, ...primary];
+          } else {
+            directResults = await searchTMDB(q, t as any, tmdbLanguageFromQuery(q));
           }
-          return await searchTMDB(q, t as any, tmdbLanguageFromQuery(q));
+
+          // Season-named queries ("signal part 2", "Signal Season 2",
+          // "某剧 第2季") match no show-level title on TMDB: the season name
+          // lives on /tv/{id}/season/{n}. Search the base title, find the
+          // matching show and attach its season card.
+          // Movie normalization keeps sequel markers ("Part 2"/"第二部") out
+          // of the TV season parser; TV/All still resolve season cards.
+          const seasonInfo = type === MediaType.MOVIE
+            ? { base: normQuery.base, season: null }
+            : normQuery.season != null
+              ? { base: normQuery.base, season: normQuery.season }
+              : parseSeasonSuffix(q);
+          // Year / episode-qualified queries ("signal 2026", "signal S2E7"):
+          // retry the normalized base title only when the literal query found
+          // nothing, so titles like "Blade Runner 2049" keep their year.
+          if (!directResults.length && !seasonInfo.season
+              && normQuery.base && normQuery.base.toLowerCase() !== q.toLowerCase()) {
+            directResults = await searchTMDB(normQuery.base, t as any, tmdbLanguageFromQuery(normQuery.base));
+          }
+          if (!directResults.length && normQuery.alternates?.length) {
+            for (const alt of normQuery.alternates) {
+              const altRes = await searchTMDB(alt, t as any, tmdbLanguageFromQuery(alt));
+              if (altRes.length > 0) {
+                directResults = altRes;
+                break;
+              }
+            }
+          }
+          if (seasonInfo.season && seasonInfo.base && type !== MediaType.MOVIE) {
+            const base = seasonInfo.base;
+            const baseLang = tmdbLanguageFromQuery(base);
+            const baseTv = await searchTMDB(base, 'tv', baseLang);
+            const normalize = (v: any) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+            const bn = normalize(base);
+            const show = (bn.length >= 2
+              ? baseTv.find((it: any) => typeof it?.id === 'number'
+                  && [it?.name, it?.title, it?.original_name, it?.original_title].some((v: string) => normalize(v) === bn))
+              : undefined) || baseTv.find((it: any) => typeof it?.id === 'number'
+                && [it?.name, it?.title].some((v: string) => {
+                    const n = normalize(v);
+                    return !!n && !!bn && (n.includes(bn) || bn.includes(n));
+                }));
+            let seasonCard: any = null;
+            if (show) {
+              const sd = await getTMDBSeasonDetails(show.id, seasonInfo.season, baseLang);
+              if (sd && (sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number')) {
+                const showName = show.name || show.title || base;
+                const seasonName = sd.name || `${showName} Season ${seasonInfo.season}`;
+                seasonCard = {
+                  id: show.id,
+                  name: seasonName,
+                  title: seasonName,
+                  original_name: show.original_name,
+                  overview: sd.overview || show.overview || '',
+                  poster_path: sd.poster_path || show.poster_path || null,
+                  backdrop_path: show.backdrop_path || null,
+                  first_air_date: sd.air_date || show.first_air_date || '',
+                  media_type: 'tv',
+                  genre_ids: show.genre_ids || [],
+                  vote_average: show.vote_average || 0,
+                };
+              }
+            }
+            const merged: any[] = [];
+            if (seasonCard) merged.push(seasonCard);
+            merged.push(...directResults, ...baseTv);
+            return merged;
+          }
+          return directResults;
         }
         return [];
       },
@@ -2773,48 +3064,54 @@ export const searchMedia = async (
         const { getEnabledPlugins } = usePluginStore.getState();
         const plugins = getEnabledPlugins();
         if (plugins.length === 0) return [];
-        const results = await Promise.all(plugins.map(async p => {
-          try {
-            const executor = new PluginExecutor(p);
-            return await executor.executeSearch(q);
-          } catch {
-            return [];
-          }
-        }));
-        return results.flat();
+        const runPlugins = async (queryText: string) => {
+          const results = await Promise.all(plugins.map(async p => {
+            try {
+              const executor = new PluginExecutor(p);
+              return await executor.executeSearch(queryText);
+            } catch {
+              return [];
+            }
+          }));
+          return results.flat();
+        };
+        const primary = await runPlugins(q);
+        if (primary.length > 0) return primary;
+        if (normQuery.base && normQuery.base.toLowerCase() !== q.toLowerCase()) {
+          return await runPlugins(normQuery.base);
+        }
+        return primary;
       },
       []
     )
   ]);
   if (diagEnabled) addStep('并行阶段', parallelT0, 'parallel');
 
-  // Convert Plugin Results
-  const pluginItems: MediaItem[] = pluginRes.map((item: any) => {
-      const normalizeType = (t: string | undefined): MediaType => {
-          const s = (t || '').toLowerCase();
-          if (s.includes('movie') || s.includes('film')) return MediaType.MOVIE;
-          if (s.includes('tv') || s.includes('series')) return MediaType.TV_SERIES;
-          if (s.includes('book') || s.includes('novel')) return MediaType.BOOK;
-          if (s.includes('comic') || s.includes('manga')) return MediaType.COMIC;
-          if (s.includes('music') || s.includes('album')) return MediaType.MUSIC;
-          if (s.includes('short')) return MediaType.SHORT_DRAMA;
-          return MediaType.OTHER;
-      };
-
-      return {
-          id: uuidv4(),
-          title: item.title,
-          directorOrAuthor: item.directorOrAuthor || "",
-          description: item.description || "",
-          releaseDate: item.year || "",
-          type: normalizeType(item.type),
-          isOngoing: false,
-          posterUrl: normalizeImageUrl(item.poster),
-          rating: item.rating,
-          status: 'To Watch',
-          addedAt: new Date().toISOString()
-      };
+  // Convert Plugin Results (shared with the query-rewrite second round below)
+  const normalizePluginType = (t: string | undefined): MediaType => {
+      const sv = (t || '').toLowerCase();
+      if (sv.includes('movie') || sv.includes('film')) return MediaType.MOVIE;
+      if (sv.includes('tv') || sv.includes('series')) return MediaType.TV_SERIES;
+      if (sv.includes('book') || sv.includes('novel')) return MediaType.BOOK;
+      if (sv.includes('comic') || sv.includes('manga')) return MediaType.COMIC;
+      if (sv.includes('music') || sv.includes('album')) return MediaType.MUSIC;
+      if (sv.includes('short')) return MediaType.SHORT_DRAMA;
+      return MediaType.OTHER;
+  };
+  const toMediaItemFromPlugin = (item: any): MediaItem => ({
+      id: uuidv4(),
+      title: item.title,
+      directorOrAuthor: item.directorOrAuthor || "",
+      description: item.description || "",
+      releaseDate: item.year || "",
+      type: normalizePluginType(item.type),
+      isOngoing: false,
+      posterUrl: normalizeImageUrl(item.poster),
+      rating: item.rating,
+      status: 'To Watch',
+      addedAt: new Date().toISOString()
   });
+  const pluginItems: MediaItem[] = pluginRes.map(toMediaItemFromPlugin);
 
   // Convert TMDB Results (shared with the query-rewrite second round below)
   const toMediaItemFromTMDB = (item: any): MediaItem => ({
@@ -2836,26 +3133,53 @@ export const searchMedia = async (
     .filter((item: any) => item.media_type !== 'person')
     .map(toMediaItemFromTMDB);
 
-  // Convert Bangumi Results
-  const bangumiItems: MediaItem[] = bangumiRes.map((item: any) => {
+  // Convert Bangumi Results (shared with the query-rewrite second round below)
+  const pickBangumiTitle = (item: any): string => {
+      const cn = String(item.name_cn || '').trim();
+      const orig = String(item.name || '').trim();
+      if (isChinese) {
+          if (!cn) return orig;
+          // name_cn can be a generic short title ("三体") while the original
+          // name carries the adaptation/volume ("三体漫画 : 第一部"). Keep the
+          // specific one so different works don't collapse under one name.
+          if (orig && orig !== cn && /[\u4e00-\u9fff]/.test(orig) && orig.includes(cn)
+              && /(漫画|卷|册|部|外传|前传|续篇|篇|上|下)/.test(orig)) {
+              return orig;
+          }
+          return cn;
+      }
+      return orig || cn;
+  };
+  const toMediaItemFromBangumi = (item: any): MediaItem => {
       let mType = MediaType.OTHER;
-      if (item.type === 1) mType = (type === MediaType.COMIC) ? MediaType.COMIC : MediaType.BOOK;
+      // Bangumi type 1 is books+comics and type 6 is real-action TV/movie;
+      // map by the active filter so the result survives the type filter.
+      if (item.type === 1) {
+          if (type === MediaType.COMIC) mType = MediaType.COMIC;
+          else if (type === MediaType.BOOK) mType = MediaType.BOOK;
+          else if (/漫画|manga|comic|连环画|画集/i.test(`${item.name_cn || ''} ${item.name || ''}`)) mType = MediaType.COMIC;
+          else mType = MediaType.BOOK;
+      }
       else if (item.type === 2) mType = MediaType.TV_SERIES;
       else if (item.type === 3) mType = MediaType.MUSIC;
       else if (item.type === 4) mType = MediaType.OTHER; // Bangumi subject type 4 = game
-      else if (item.type === 6) mType = MediaType.TV_SERIES;
+      else if (item.type === 6) {
+          mType = type === MediaType.MOVIE ? MediaType.MOVIE
+              : type === MediaType.SHORT_DRAMA ? MediaType.SHORT_DRAMA
+              : MediaType.TV_SERIES;
+      }
 
       const releaseDate = String(item.date || item.air_date || '').trim();
       const rawPoster = String(item.images?.large || item.images?.common || '').trim();
       const posterUrl = rawPoster ? normalizeImageUrl(rawPoster.replace(/^http:\/\//i, 'https://')) : undefined;
       const score = (typeof item.score === 'number' ? item.score : (typeof item.rating?.score === 'number' ? item.rating.score : undefined));
-      
+
       return {
           id: uuidv4(),
           // Bangumi is a Chinese database; for a non-Chinese query prefer the
           // original (often Japanese/romaji) name over the Chinese translation
           // so results stay in the language the user searched in.
-          title: isChinese ? (item.name_cn || item.name) : (item.name || item.name_cn),
+          title: pickBangumiTitle(item),
           directorOrAuthor: "",
           description: item.summary || "",
           releaseDate,
@@ -2866,21 +3190,31 @@ export const searchMedia = async (
           status: 'To Watch',
           addedAt: new Date().toISOString()
       };
-  });
+  };
+  const bangumiItems: MediaItem[] = bangumiRes.map(toMediaItemFromBangumi);
 
   const baseItems = [...pluginItems, ...tmdbItems, ...bangumiItems];
   const baseItemsForCount = (type && type !== 'All') ? baseItems.filter(it => it.type === type) : baseItems;
+  // Identity includes the media type: a novel and its TV/film adaptation
+  // share a title but are different rows ("三体" book + "三体" series), while
+  // the same work fetched from two providers still merges.
+  const mediaIdentityKey = (item: MediaItem): string => {
+      const normTitle = item.title.trim().toLowerCase();
+      const year = item.releaseDate && item.releaseDate.length >= 4
+          ? `|${item.releaseDate.substring(0, 4)}`
+          : '';
+      return `${item.type}|${normTitle}${year}`;
+  };
   const baseUnique = new Map<string, MediaItem>();
   for (const item of baseItemsForCount) {
-      const normTitle = item.title.trim().toLowerCase();
-      let key = normTitle;
-      if (item.releaseDate && item.releaseDate.length >= 4) {
-          key = `${normTitle}|${item.releaseDate.substring(0, 4)}`;
-      }
+      const key = mediaIdentityKey(item);
       if (!baseUnique.has(key)) baseUnique.set(key, item);
   }
   const normalizeKey = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '').trim();
-  const qKey = normalizeKey(q);
+  // Score against the cleaned query (type/edition words removed) so
+  // "三体 小说 死神永生" gives all-token credit to "三体Ⅲ：死神永生".
+  const scoringQuery = normQuery.coreQuery || normQuery.base || q;
+  const qKey = normalizeKey(scoringQuery);
   // Containment only counts as a strong (90) match when the shared fragment is
   // substantial: a short Latin query behaves like an acronym and its substring
   // hits are noise ("aos" ⊂ "aviso aos navegantes" matched 12 Portuguese films
@@ -2899,14 +3233,23 @@ export const searchMedia = async (
     const t = normalizeKey(title);
     if (!t || !qKey) return 0;
     if (t === qKey) return 100;
-    if ((t.includes(qKey) || qKey.includes(t)) && isSubstantialFragment(t, qKey)) return 90;
-    const qTokens = q.toLowerCase().split(/[\s,，.。·:：]+/).map(normalizeKey).filter(w => w.length >= 2);
+    const qTokens = scoringQuery.toLowerCase().split(/[\s,，.。·:：]+/).map(normalizeKey).filter(w => w.length >= 2);
+    let tokenScore = 0;
     if (qTokens.length >= 2) {
       const hits = qTokens.filter(w => t.includes(w)).length;
-      if (hits === qTokens.length) return 70;
-      if (hits > 0) return 30;
+      if (hits === qTokens.length) tokenScore = 70;
+      else if (hits > 0) tokenScore = 30;
     }
-    return 0;
+    if ((t.includes(qKey) || qKey.includes(t)) && isSubstantialFragment(t, qKey)) {
+      const shorter = t.length <= qKey.length ? t : qKey;
+      const longer = t.length <= qKey.length ? qKey : t;
+      // With a multi-token query, a short title matching only one part
+      // ("三体" against "三体 死神永生") is not a strong containment match;
+      // let the all-token match ("三体Ⅲ：死神永生") win.
+      const coverageOk = qTokens.length < 2 || shorter.length / longer.length >= 0.5;
+      if (coverageOk) return Math.max(90, tokenScore);
+    }
+    return tokenScore;
   };
   const baseScores = Array.from(baseUnique.values()).map(it => relevanceScore(it.title));
   // An alias hit survives TMDB returning alternate titles ("Marvel's Agents
@@ -2940,27 +3283,43 @@ export const searchMedia = async (
           .map(x => x.it);
       try { onPartial(rankedBase); } catch {}
   }
+  const seasonWordingRe = /第\s*[0-9一二三四五六七八九十]+\s*[季部]|最新一?[季集]|季播|番剧|分季/;
+  const seasonEnglishRe = /\bseason\s*\d+\b|\bseason\s+(?:one|two|three|four|five|six|seven|eight|nine|ten)\b|\bnew season\b|\bs\d{1,2}\s?[eE]\d{1,2}\b|\b(?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+season\b|\blatest (?:episode|season)\b/i;
+  // Explicit season wording disables the fuzzy rewrite (the TMDB season
+  // path above handles it). The TV type filter itself must NOT disable the
+  // rewrite: a fuzzy description ("a wuxia cartoon with a cat and a rabbit")
+  // under the TV filter still needs canonical-title candidates.
+  const explicitSeasonQuery = normQuery.season != null || seasonWordingRe.test(q) || seasonEnglishRe.test(q);
   const isSeriesTarget = type === MediaType.TV_SERIES
-      || /第\s*[0-9一二三四五六七八九十]+\s*季|最新一?季|季播|番剧|分季/.test(q)
-      || /\bseason\s*\d+\b|\bnew season\b|\bs\d{1,2}\s?e\d{1,2}\b|latest episode/i.test(q)
+      || seasonWordingRe.test(q)
+      || seasonEnglishRe.test(q)
       || baseUniqueItems.some(it => it.type === MediaType.TV_SERIES && relevanceScore(it.title) >= 70);
   // Consult the AI unless we already have the exact work, or several
   // title-relevant hits (previously any 8+ results suppressed the AI call,
   // which let fuzzy matches bury the real one).
+  const seriesTypeHint = normQuery.typeHint === 'Book' || normQuery.typeHint === 'Comic'
+      || normQuery.typeHint === 'TV Series' || normQuery.typeHint === 'Short Drama';
+  const needsSeriesExpansion = !!normQuery.wantsComplete && (
+      seriesTypeHint
+      || type === MediaType.BOOK || type === MediaType.COMIC
+      || type === MediaType.TV_SERIES || type === MediaType.SHORT_DRAMA
+      || /全集|合集|系列|三部曲|全套|全部|complete\s+series|full\s+series/i.test(q)
+  );
   const shouldUseAI = isSeriesTarget || (!hasExactBaseMatch && !(baseScores.filter(s => s >= 90).length >= 4));
-  let aiNeeded = shouldUseAI;
+  let aiNeeded = shouldUseAI || (needsSeriesExpansion && !!useAIStore.getState().getDecryptedApiKey());
 
   // AI query rewrite for "hard" queries: when the AI is about to be consulted
   // anyway and the structured sources found nothing title-relevant (acronyms,
   // loose descriptions, actor names), a short no-search AI call maps the
-  // query to canonical title candidates and a second TMDB round tries them.
-  // One confident candidate whose TMDB hit matches it back replaces the main
-  // AI round entirely (~2s instead of 6-16s); otherwise the candidates ride
-  // along in the AI prompt as intent hints. Rewrite-derived results always
-  // rank below original-query results — the term is a guess, the query is
-  // intent.
+  // query to canonical title candidates and a second structured round tries
+  // them against TMDB, Bangumi and enabled plugins. One confident candidate
+  // whose hit matches it back replaces the main AI round entirely (~2s
+  // instead of 6-16s); otherwise the candidates ride along in the AI prompt
+  // as intent hints. Rewrite-derived results always rank below
+  // original-query results — the term is a guess, the query is intent.
   let rewriteTerms: string[] = [];
   let rewriteValidated: string[] = [];
+  let rewriteConfirmed: string[] = [];
   let rewriteItems: MediaItem[] = [];
   // When to consult the rewrite (issues found by real-key testing):
   //  - hard queries: the AI is running anyway and nothing title-relevant matched;
@@ -2973,7 +3332,8 @@ export const searchMedia = async (
   const acronymLike = qKey.length >= 2 && qKey.length <= 4
       && /^[a-z0-9]+$/.test(qKey) && /[a-z]/.test(qKey);
   const strongContainmentCount = baseScores.filter(s => s === 90).length;
-  const rewriteWanted = !!useAIStore.getState().getDecryptedApiKey() && !isSeriesTarget && (
+  const rewriteWanted = !!useAIStore.getState().getDecryptedApiKey() && !explicitSeasonQuery && (
+      needsSeriesExpansion ||
       (aiNeeded && !baseScores.some(s => s >= 90)) ||
       (strongContainmentCount >= 2 && !hasExactBaseMatch && !aliasHit) ||
       (acronymLike && baseScores.some(s => s === 100))
@@ -2984,8 +3344,8 @@ export const searchMedia = async (
   // out of the engine circuit until its result is used — a rewrite that
   // resolves the query on its own discards it, and a discarded lookup must not
   // count as a failed one.
-  let earlyPrefetch: { promise: Promise<string>; startedAt: number } | null = null;
-  if (rewriteWanted && aiNeeded && !canUseNativeSearch(true)) {
+  let earlyPrefetch: { promise: Promise<{ text: string; failed: boolean }>; startedAt: number } | null = null;
+  if (rewriteWanted && aiNeeded && !canUseNativeSearch(true) && type !== MediaType.SHORT_DRAMA) {
     earlyPrefetch = { promise: prefetchEngineContext(q, type), startedAt: performance.now() };
   }
   if (rewriteWanted) {
@@ -2993,56 +3353,103 @@ export const searchMedia = async (
     const rewriteT0 = performance.now();
     rewriteTerms = getCachedRewrite(q);
     if (rewriteTerms.length === 0) {
+      const hintedType = normQuery.typeHint || (type && type !== 'All' ? String(type) : '');
+      const rewriteTypeHint = hintedType
+        ? (isChinese ? `（用户想找的类型：${hintedType}）` : ` (target type: ${hintedType})`)
+        : '';
       const rewritePrompt = isChinese
-        ? `用户在媒体搜索中输入："${q}"。它可能不是作品的标准标题（可能是缩写、绰号、大致描述或演员/角色名）。推断用户最想找的作品，返回 1-3 个候选的标准名称（最广为人知的原名，中文作品用中文名），按可能性从高到低排列。今天是 ${todayAnchor}，"今年/去年/10年前"等相对时间以该日期为准。只返回 JSON 字符串数组，如 ["Agents of S.H.I.E.L.D."]；无法推断则返回 []。不要解释。`
-        : `The user searched for: "${q}" in a media tracker. It may not be a work's canonical title (an abbreviation, a nickname, a loose description, or an actor/character name). Infer the work the user most likely wants and return 1-3 canonical title candidates (best-known original titles), most likely first. Today is ${todayAnchor}; resolve relative time like "10 years ago" against this date. Return ONLY a JSON array of strings, e.g. ["Agents of S.H.I.E.L.D."]; return [] if you cannot infer. No explanations.`;
+        ? `用户在媒体搜索中输入："${q}"。${rewriteTypeHint}它可能不是作品的标准标题：可能是缩写、绰号、演员/角色名，或对年代/类型/剧情/角色特征的模糊描述（例如"主角里有猫和兔子的国产武侠动画"）。请推断最可能指向的具体作品，返回 1-3 个候选的标准标题（中文作品用中文名，外国作品给出最广为人知的原名或中文名），按可能性从高到低排列。若描述提到角色或设定特征，请据此推断作品名。若查询要求完整版/全集/三部曲/系列且目标作品确有多部（如小说三部曲），请按顺序返回该系列各部的主要作品名（最多 3 个）；若只是单部作品的剪辑版/完整版，仍只返回该作品名。今天是 ${todayAnchor}，"今年/去年/10年前"等相对时间以该日期为准。只返回 JSON 字符串数组，如 ["Agents of S.H.I.E.L.D."]；无法推断则返回 []。不要解释。`
+        : `The user searched for: "${q}" in a media tracker.${rewriteTypeHint} It may not be a work's canonical title: it could be an abbreviation, a nickname, an actor/character name, or a loose description of era/genre/plot/character traits (e.g. "an old Chinese wuxia cartoon with a cat and a rabbit as leads"). Infer the specific work the user most likely wants and return 1-3 canonical title candidates (original or best-known localized title), most likely first. If the description mentions character or setting traits, use them to identify the title. If the query asks for a complete edition/collection/trilogy/series and the work truly has multiple installments (e.g. a novel trilogy), return the main installment titles in order (max 3); if it is just a single work's cut/edition, return only that work's title. Today is ${todayAnchor}; resolve relative time like "10 years ago" against this date. Return ONLY a JSON array of strings, e.g. ["Agents of S.H.I.E.L.D."]; return [] if you cannot infer. No explanations.`;
       try {
-        // Never thinks on purpose: REWRITE_TIMEOUT_MS and the 200-token cap
-        // leave no room for it, and a timed-out rewrite is a lost rewrite.
-        const raw = await withTimeout(
-          callAI([
+        // The rewrite must never think; the 200-token cap and the off level
+        // leave no room for it. The UI stops waiting at REWRITE_TIMEOUT_MS,
+        // but the request itself is bounded later and a late answer is
+        // cached so the next search does not pay for it again.
+        const rewriteCall = callAI([
             { role: "system", content: "You are a precise assistant. Respond ONLY with a JSON array of strings, no markdown." },
             { role: "user", content: rewritePrompt }
-          ], 0, { disableSearch: true, maxTokens: 200, reasoningEffort: 'off' }),
-          REWRITE_TIMEOUT_MS,
-          ""
-        );
+          ], 0, { disableSearch: true, maxTokens: 200, reasoningEffort: 'off', requestTimeoutMs: REWRITE_REQUEST_TIMEOUT_MS })
+          .catch(() => "");
+        const raw = await withTimeout(rewriteCall, REWRITE_TIMEOUT_MS, "");
         rewriteTerms = parseRewriteTerms(raw, q);
+        if (!raw) {
+          // Late result: keep it for the next lookup instead of discarding
+          // paid-for tokens. Never overwrite an already-cached rewrite.
+          void rewriteCall.then(late => {
+            if (!late || getCachedRewrite(q).length > 0) return;
+            const lateTerms = parseRewriteTerms(late, q);
+            if (lateTerms.length > 0) cacheRewrite(q, lateTerms);
+          }).catch(() => {});
+        }
       } catch {
         rewriteTerms = [];
       }
       if (rewriteTerms.length > 0) cacheRewrite(q, rewriteTerms);
     }
-    // Second TMDB round with the candidates — only when the type filter
-    // admits movies/TV at all (TV_SERIES never reaches this block: it forces
-    // isSeriesTarget, which disables the rewrite).
-    if (rewriteTerms.length > 0 && (!type || type === 'All' || type === MediaType.MOVIE)) {
-      const t = (type === MediaType.MOVIE) ? 'movie' : 'multi';
-      const flat = (await Promise.all(
-        rewriteTerms.map(term => searchTMDB(term, t as any, tmdbLanguageFromQuery(term)))
-      ))
-        .flat()
-        .filter((item: any) => item.media_type !== 'person');
-      rewriteItems = flat.map(toMediaItemFromTMDB);
-      // A term is "validated" when a returned title matches it back.
-      for (const term of rewriteTerms) {
-        const tn = normalizeKey(term);
+    // Second structured round with the candidates across TMDB, Bangumi and
+    // enabled plugins. Fuzzy descriptions of Chinese animation / novels often
+    // resolve better in Bangumi than in TMDB, so all configured structured
+    // sources participate.
+    if (rewriteTerms.length > 0 && type !== MediaType.OTHER) {
+      const tmdbAllowed = !type || type === 'All' || type === MediaType.MOVIE || type === MediaType.TV_SERIES;
+      const t = (type === MediaType.MOVIE) ? 'movie' : (type === MediaType.TV_SERIES) ? 'tv' : 'multi';
+      const bangumiAllowed = enableBangumi && (!type || type === 'All' || bangumiSubjectType !== undefined);
+      const enabledPluginsForRewrite = usePluginStore.getState().getEnabledPlugins();
+      const termResults = await Promise.all(rewriteTerms.map(async (term) => {
+        const [tmdbTerm, bangumiTerm, pluginTerm] = await Promise.all([
+          tmdbAllowed
+            ? searchTMDB(term, t as any, tmdbLanguageFromQuery(term)).catch(() => [] as any[])
+            : Promise.resolve([] as any[]),
+          bangumiAllowed
+            ? searchBangumi(term, bangumiSubjectType).catch(() => [] as any[])
+            : Promise.resolve([] as any[]),
+          enabledPluginsForRewrite.length > 0
+            ? Promise.all(enabledPluginsForRewrite.map(async (p) => {
+                try { return await new PluginExecutor(p).executeSearch(term); } catch { return []; }
+              })).then(rows => rows.flat())
+            : Promise.resolve([] as any[]),
+        ]);
+        return { term, tmdb: tmdbTerm, bangumi: bangumiTerm, plugin: pluginTerm };
+      }));
+      const tmdbRewriteItems = termResults
+        .flatMap(r => r.tmdb)
+        .filter((item: any) => item.media_type !== 'person')
+        .map(toMediaItemFromTMDB);
+      const bangumiRewriteItems = termResults
+        .flatMap(r => r.bangumi)
+        .map(toMediaItemFromBangumi);
+      const pluginRewriteItems = termResults
+        .flatMap(r => r.plugin)
+        .map(toMediaItemFromPlugin);
+      rewriteItems = [...pluginRewriteItems, ...tmdbRewriteItems, ...bangumiRewriteItems];
+      // Loose validation keeps candidates ranked above unrelated AI noise;
+      // strict validation (exact or >= 0.9 similarity) is required before
+      // skipping the main AI round.
+      for (const entry of termResults) {
+        const tn = normalizeKey(entry.term);
         if (!tn) continue;
-        const hit = flat.some((item: any) => {
-          const itn = normalizeKey(item.title || item.name || '');
-          return !!itn && (itn.includes(tn) || tn.includes(itn));
-        });
-        if (hit) rewriteValidated.push(term);
+        const titles = [
+          ...entry.tmdb.filter((it: any) => it.media_type !== 'person').map((it: any) => it.title || it.name || ''),
+          ...entry.bangumi.map((it: any) => isChinese ? (it.name_cn || it.name) : (it.name || it.name_cn)),
+          ...entry.plugin.map((it: any) => it.title || ''),
+        ]
+          .map((x: any) => normalizeKey(String(x || '')))
+          .filter(Boolean);
+        const looseHit = titles.some((itn: string) => itn.includes(tn) || tn.includes(itn));
+        const strictHit = titles.some((itn: string) => itn === tn || titleSimilarity(itn, tn) >= 0.9);
+        if (looseHit) rewriteValidated.push(entry.term);
+        if (strictHit) rewriteConfirmed.push(entry.term);
       }
     }
     // Skip the main AI round only when the model was confident (a single
-    // candidate) AND TMDB confirmed it — trusting a multi-candidate guess
-    // would turn one wrong guess into the only answer. Series targets still
-    // consult the AI for the latest-season lookup.
-    if (rewriteTerms.length === 1 && rewriteValidated.length > 0 && !isSeriesTarget) {
+    // candidate) AND a structured source strictly confirmed it — trusting a
+    // multi-candidate or partial guess would turn one wrong guess into the
+    // only answer. Explicit season queries never reach this block anyway.
+    if (rewriteTerms.length === 1 && rewriteConfirmed.length > 0 && !explicitSeasonQuery
+        && type !== MediaType.SHORT_DRAMA) {
       aiNeeded = false;
     }
-    if (diagEnabled) addStep('查询改写', rewriteT0, String(useAIStore.getState().provider || 'ai'), { terms: rewriteTerms, validated: rewriteValidated, aiNeeded });
+    if (diagEnabled) addStep('查询改写', rewriteT0, String(useAIStore.getState().provider || 'ai'), { terms: rewriteTerms, validated: rewriteValidated, confirmed: rewriteConfirmed, aiNeeded });
   }
 
   // TMDB multi-search person entries (actors/directors) used to be dropped
@@ -3100,7 +3507,51 @@ export const searchMedia = async (
   // web data even when the model skips the web_search tool.
   if (aiNeeded) onPhase?.('websearch');
   const useSearchContext = aiNeeded && !canUseNativeSearch(true);
-  if (useSearchContext && isSeriesTarget) {
+  if (useSearchContext && type === MediaType.SHORT_DRAMA) {
+      // Short dramas have no reliable central database; gather multiple web
+      // angles (original query, rewrite candidates, cast/episode/platform
+      // phrases) so the AI has real evidence to work with.
+      const searchProviderName = String(useAIStore.getState().searchProvider || 'search');
+      const queryList: string[] = [];
+      const seenQueries = new Set<string>();
+      const addQuery = (rawQ: string) => {
+          const v = String(rawQ || '').replace(/\s+/g, ' ').trim();
+          const k = v.toLowerCase();
+          if (!v || seenQueries.has(k)) return;
+          seenQueries.add(k);
+          queryList.push(v);
+      };
+      const addVariants = (term: string) => {
+          const t = String(term || '').trim();
+          if (!t) return;
+          const labelled = /短剧|short\s*drama/i.test(t);
+          addQuery(t);
+          if (!labelled) addQuery(isChinese ? `${t} 短剧` : `${t} short drama`);
+          addQuery(isChinese ? `${t} 短剧 全集 演员 剧情 播出平台` : `${t} short drama full episodes cast plot platform`);
+      };
+      // Prefer canonical rewrite candidates first; fall back to the raw
+      // (often long descriptive) query when there is no rewrite candidate.
+      for (const term of rewriteTerms.slice(0, 3)) addVariants(term);
+      addVariants(q);
+      if (normQuery.base && normQuery.base.toLowerCase() !== q.toLowerCase()) addVariants(normQuery.base);
+      const queries = queryList.slice(0, 6);
+      const ctxArr = await Promise.all(queries.map(qv => timed(
+          '短剧网页搜索',
+          searchProviderName,
+          async () => await performClientSideSearch(qv, true, MediaType.SHORT_DRAMA, true),
+          ""
+      )));
+      const parseCtx = (s: string): any[] => { try { const arr = JSON.parse(s); return Array.isArray(arr) ? arr : []; } catch { return []; } };
+      const seenCtx = new Set<string>();
+      const mergedCtx: any[] = [];
+      for (const it of ctxArr.flatMap(parseCtx)) {
+          const key = `${String(it?.title || '').toLowerCase()}|${String(it?.link || '')}`;
+          if (seenCtx.has(key)) continue;
+          seenCtx.add(key);
+          mergedCtx.push(it);
+      }
+      searchContext = mergedCtx.length > 0 ? JSON.stringify(mergedCtx.slice(0, 16)) : "";
+  } else if (useSearchContext && isSeriesTarget) {
       // Seasonal work: also search for the latest episode/season and merge it in
       // — a plain title query usually surfaces only the show itself or older
       // seasons. The season results lead the context so the model sees them first.
@@ -3141,8 +3592,9 @@ export const searchMedia = async (
   } else if (useSearchContext && earlyPrefetch) {
       // Already running since before the rewrite. Only now that its result is
       // used does it count for the engine circuit.
-      searchContext = await earlyPrefetch.promise;
-      noteEngineResult(searchContext);
+      const prefetched = await earlyPrefetch.promise;
+      searchContext = prefetched.text;
+      noteEngineResult(searchContext, prefetched.failed, 'search');
       if (diagEnabled) {
         addStep('网页搜索上下文', earlyPrefetch.startedAt, String(useAIStore.getState().searchProvider || 'search'), { ok: searchContext !== "", overlappedRewrite: true });
       }
@@ -3242,12 +3694,30 @@ export const searchMedia = async (
           }
       }
 
+      if (type === MediaType.SHORT_DRAMA) {
+          userPrompt += isChinese
+              ? `\n[短剧检索] 短剧来源分散（抖音/快手/红果短剧/点众/九州/ReelShort/DramaBox/WeTV/爱奇艺/腾讯视频/优酷/芒果TV/B站/微博/小红书/豆瓣等），TMDB/Bangumi 覆盖很少。必须优先用 web_search 多角度检索：作品名、主演、剧情、播出平台、年份、"短剧 全集 演员表"等，并交叉核实。若查询是模糊描述，先从搜索结果推断短剧名再核实。即使缺少海报/TMDB ID，也要返回准确的短剧名、年份、主演、简介、集数/更新状态与播出平台信息；不要把无关新闻或营销软文当成作品。`
+              : `\n[SHORT DRAMA SOURCES] Short dramas are scattered across many platforms (Douyin, Kuaishou, Hongguo, Dianzhong, Jiuzhou, ReelShort, DramaBox, WeTV, iQIYI, Tencent Video, Youku, Mango TV, Bilibili, Weibo, Xiaohongshu, Douban, etc.) and TMDB/Bangumi barely index them. You MUST prefer multiple web_search queries (title, cast, plot, platform, year, "short drama full episodes cast") and cross-check results. If the query is a loose description, infer the drama title from search results first, then verify. Even without a poster or TMDB ID, return the accurate short-drama title, year, cast, description, episode/update status and platform; ignore unrelated news or promotional articles.`;
+      }
+
+      if (!type || type === 'All') {
+          userPrompt += isChinese
+              ? `\n[多类型] 同一作品的原著小说、电视剧、电影、动画、漫画、音乐等是不同类型条目；若查询存在多种改编/原著（例如搜索"三体"时同时存在小说和电视剧），请同时返回相关类型并准确填写 type 字段，不要只返回单一类型。`
+              : `\n[MULTI-TYPE] Source works and adaptations are separate entries with different types: if a query matches multiple types (e.g. "The Three-Body Problem" has both a novel and a TV series), return the relevant types too and set the type field accurately; do not return only one type.`;
+      }
+
       // Output language must match the query language (same rule as the TMDB
       // search above): the model otherwise mirrors whatever language the
       // snippets use, producing mixed zh/en titles and descriptions.
       userPrompt += isChinese
           ? `\n[语言] 所有字段（title、directorOrAuthor、cast、description、latestUpdateInfo）必须全部用简体中文填写，外国作品使用通用中文译名。`
           : `\n[LANGUAGE] Fill ALL fields (title, directorOrAuthor, cast, description, latestUpdateInfo) in English; use the common English title for foreign works.`;
+      if (!searchContext && getEngineCircuitInfo('search').open) {
+          const info = getEngineCircuitInfo('search');
+          userPrompt += isChinese
+              ? `\n[搜索不可用] 联网搜索引擎 "${info.provider}" 正在冷却（至 ${new Date(info.until).toLocaleTimeString()}），本次没有联网结果。不要凭记忆断言 2026 年的新季/新播出状态或编造首播日期；无法确认的条目请明确标注未核实。`
+              : `\n[SEARCH UNAVAILABLE] The web search engine "${info.provider}" is in cool-down until ${new Date(info.until).toLocaleTimeString()}; no web results were fetched. Do NOT assert recent-season/airing status or invent premiere dates from memory; mark anything unconfirmed as unverified.`;
+      }
       if (rewriteTerms.length > 0) {
           userPrompt += isChinese
               ? `\n[候选] 查询"${query}"可能指代：${JSON.stringify(rewriteTerms)}${rewriteValidated.length > 0 ? `；其中已在 TMDB 确认存在：${JSON.stringify(rewriteValidated)}` : ''}。请结合这些候选判断用户意图。`
@@ -3409,12 +3879,7 @@ export const searchMedia = async (
   const uniqueItems = new Map<string, MediaItem>();
 
   for (const item of allItems) {
-      const normTitle = item.title.trim().toLowerCase();
-      let key = normTitle;
-      if (item.releaseDate && item.releaseDate.length >= 4) {
-          key = `${normTitle}|${item.releaseDate.substring(0, 4)}`;
-      }
-
+      const key = mediaIdentityKey(item);
       const prev = uniqueItems.get(key);
       if (!prev) uniqueItems.set(key, item);
       else uniqueItems.set(key, mergeMediaItems(prev, item));
@@ -3473,13 +3938,50 @@ export const searchMedia = async (
       if (rank >= 0) return 1000 - rank;
       const rel = relevanceScore(it.title);
       // AI works are semantic suggestions: above unverified provider noise,
-      // below any literal title match.
-      return aiItemIds.has(it.id) ? Math.max(rel, 50) : rel;
+      // below any literal title match (structured exact/containment hits).
+      if (aiItemIds.has(it.id)) {
+          return rel >= 90 ? 89 : Math.max(rel, 50);
+      }
+      return rel;
   };
+  const resultTypeHint = (!type || type === 'All') ? normQuery.typeHint : undefined;
   filtered = filtered
-      .map((it, i) => ({ it, i, score: ranking(it) }))
-      .sort((a, b) => (b.score - a.score) || (a.i - b.i))
+      .map((it, i) => ({ it, i, score: ranking(it), hint: resultTypeHint && it.type === resultTypeHint ? 1 : 0 }))
+      .sort((a, b) => (b.score - a.score) || (b.hint - a.hint) || (a.i - b.i))
       .map(x => x.it);
+
+  // On the All tab a strong exact/containment match from one type used to be
+  // able to fill every top-12 slot (e.g. several TV entries hiding the novel
+  // of "三体"). Keep relevance order, but if a type with a strong literal
+  // match is absent from the top cap, swap in its best item for a duplicate
+  // type's lowest-ranked one.
+  const RESULT_CAP = 12;
+  const capRelevantResults = (items: MediaItem[]): MediaItem[] => {
+      if (items.length <= RESULT_CAP) return items.slice();
+      if (type && type !== 'All') return items.slice(0, RESULT_CAP);
+      const scoreOf = new Map<MediaItem, number>(items.map(it => [it, ranking(it)]));
+      const selected = items.slice(0, RESULT_CAP);
+      const presentTypes = new Set<string>(selected.map(it => it.type));
+      const strongTypes = new Set<string>();
+      for (const it of items) {
+          if ((scoreOf.get(it) || 0) >= 90) strongTypes.add(it.type);
+      }
+      for (const t of Array.from(strongTypes)) {
+          if (presentTypes.has(t)) continue;
+          const cand = items.find(it => it.type === t && (scoreOf.get(it) || 0) >= 90);
+          if (!cand) continue;
+          let victimIdx = -1;
+          for (let k = selected.length - 1; k >= 0; k--) {
+              const count = selected.filter(x => x.type === selected[k].type).length;
+              if (count > 1) { victimIdx = k; break; }
+          }
+          if (victimIdx === -1) victimIdx = selected.length - 1;
+          selected.splice(victimIdx, 1);
+          selected.push(cand);
+          presentTypes.add(t);
+      }
+      return selected.sort((a, b) => items.indexOf(a) - items.indexOf(b));
+  };
 
   const enrichWithTMDB = async (items: MediaItem[]): Promise<MediaItem[]> => {
       const enrichT0 = performance.now();
@@ -3579,12 +4081,12 @@ export const searchMedia = async (
   // detail calls) is still pending. Show the list now — the enriched one
   // replaces it when the function resolves.
   if (onPartial && filtered.length > 0) {
-    try { onPartial(filtered.slice(0, 12)); } catch {}
+    try { onPartial(capRelevantResults(filtered)); } catch {}
   }
   filtered = await enrichWithTMDB(filtered);
   if (diagEnabled) finalizeDiagnostics();
 
-  const limited = filtered.slice(0, 12);
+  const limited = capRelevantResults(filtered);
 
   // Empty results must not be cached: a transient failure (missing key,
   // network blip, rate limit) would otherwise pin zero rows for the whole
@@ -3627,6 +4129,11 @@ export const getSearchSnippets = async (query: string): Promise<string> => {
     try {
         if (isTauriEnv) {
             // Tauri Mode
+            const updateCircuit = getEngineCircuitInfo('update');
+            if (updateCircuit.open) {
+                logCircuitSkip(query, 'update', updateCircuit);
+                return "";
+            }
              const providerList = resolveTauriSearchProviderList({
                 provider: searchProvider,
                 vertexKey: getDecryptedVertexKey(),
@@ -3640,6 +4147,7 @@ export const getSearchSnippets = async (query: string): Promise<string> => {
             });
 
             for (const eff of providerList) {
+                const start = performance.now();
                 try {
                     const rustConfig = {
                         provider: eff.provider,
@@ -3655,10 +4163,27 @@ export const getSearchSnippets = async (query: string): Promise<string> => {
 
                     const resultStr = await invoke<string>('web_search', { query, config: rustConfig });
                     const arr = JSON.parse(resultStr);
+                    try {
+                        useAIStore.getState().appendLog({
+                            id: uuidv4(),
+                            ts: Date.now(),
+                            channel: 'search',
+                            provider: eff.provider,
+                            query,
+                            request: { config: { provider: eff.provider, engine: eff.engine, user: eff.user, search_type: 'text' } },
+                            response: { count: Array.isArray(arr) ? arr.length : 0, source: 'update-snippets' },
+                            durationMs: Math.round(performance.now() - start),
+                            searchType: 'text'
+                        });
+                    } catch {}
+                    noteEngineResult(resultStr, false, 'update');
                     if (Array.isArray(arr) && arr.length > 0) {
                         return arr.slice(0, 3).map((i: any) => i.snippet || i.title).join('\n');
                     }
-                } catch (e) { console.warn("Search snippet fetch failed", e); }
+                } catch (e) {
+                    noteEngineResult("", true, 'update');
+                    console.warn("Search snippet fetch failed", e);
+                }
             }
         } else {
             // Web Mode
@@ -3854,7 +4379,8 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
                   totalEpisodesPartial: ongoing && latestMeta?.total != null && latestMeta.total <= last.episode_number,
                   seasons: withAirState.length > 0 ? withAirState : undefined,
                   tmdbId,
-                  tmdbMediaType: 'tv'
+                  tmdbMediaType: 'tv',
+                  posterUrl: getTMDBPosterUrl(details.poster_path) || undefined
               };
           }
           if (seasons.length > 0) {
@@ -3871,17 +4397,49 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
                   seasons,
                   tmdbId,
                   tmdbMediaType: 'tv',
+                  posterUrl: getTMDBPosterUrl(details.poster_path) || undefined,
                   // Structured provenance: the check compared against this page.
                   sourceUrl: `https://www.themoviedb.org/tv/${tmdbId}`
               };
           }
           return null;
       };
-      // Strict show-level match for items without a TMDB id: year ±1 first,
-      // then exact title against the full and the season-stripped base title.
-      // A loose match here would overwrite counts with another show's data,
-      // so the year window alone is never enough — the candidate title must
-      // also be recognizably the same work.
+      // Normalized title comparison shared by resolution and stored-id
+      // validation. Fraction glyphs are folded ("Ranma½" == "Ranma1/2").
+      const normTitle = (v: any): string => normalize(
+          String(v || '')
+              .replace(/½/g, '1/2').replace(/¼/g, '1/4').replace(/¾/g, '3/4')
+              .replace(/⅓/g, '1/3').replace(/⅔/g, '2/3')
+      );
+      const itemTitleTargets = (rawTitle: string): string[] => {
+          const noMarks = String(rawTitle || '').replace(/[《》「」『』]/g, '').trim();
+          const noParen = noMarks.replace(/[（(][^（）()]*[)）]/g, ' ').replace(/\s+/g, ' ').trim();
+          const out = new Set<string>();
+          for (const variant of [noParen, noMarks]) {
+              if (!variant) continue;
+              const parsed = parseSeasonSuffix(variant);
+              const base = (parsed.base || variant).replace(/[（(]\s*\d{4}\s*[）)]/g, '').trim();
+              const n = normTitle(base);
+              if (n) out.add(n);
+          }
+          return Array.from(out);
+      };
+      // A saved tmdbId is only trusted when its TMDB name actually matches
+      // the item title; an old fuzzy match ("Signal Season 2" -> 276634
+      // Anonymous Signal) is re-resolved instead of kept forever.
+      const tmdbNameMatchesItem = (details: any, item: MediaItem): boolean => {
+          const targets = itemTitleTargets(item.title);
+          if (targets.length === 0) return false;
+          const names = [details?.name, details?.original_name, details?.title, details?.original_title]
+              .filter((v: any) => typeof v === 'string' && v.trim())
+              .map((v: string) => normTitle(String(v).replace(/[（(]\s*\d{4}\s*[）)]\s*$/, '')))
+              .filter(Boolean);
+          return names.some(n => targets.some(t => n === t || similarity(n, t) >= 0.9));
+      };
+      // Strict show-level match for items without a trusted TMDB id. The
+      // candidate title must match the item's base title nearly exactly — a
+      // substring + year-window match used to tie "Signal Season 2" to
+      // "Anonymous Signal" (2025) instead of Signal (2016, S2 2026).
       const resolveTmdbTvId = async (it: MediaItem): Promise<number | undefined> => {
           // AI-added titles are decorated and season-suffixed ("《乱马1/2》 第三季
           // （新版动画）"), which TMDB search matches poorly — the counts check
@@ -3891,60 +4449,73 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
           const cleaned = it.title.replace(/[《》「」『』]/g, '').trim();
           const stripped = cleaned.replace(/第\s*[零一二三四五六七八九十\d]+\s*[季期][^》]*$/, '').trim();
           const attempts: string[] = [it.title, ...(cleaned !== it.title ? [cleaned] : []), ...(stripped && stripped !== cleaned ? [stripped] : [])];
+          const itemTargets = itemTitleTargets(it.title);
           const attemptResolve = async (titleVariant: string): Promise<number | undefined> => {
-          const { base } = parseSeasonSuffix(titleVariant);
-          const candidates = await searchTMDB(base, 'tv', tmdbLanguageForItem(it));
-          if (!candidates || candidates.length === 0) return undefined;
-          // TMDB titles often carry a disambiguating year ("Ranma½ (2024)");
-          // strip it before comparing, it is not part of the work's name.
-          const stripYear = (s: string) => String(s || '').replace(/[（(]\s*\d{4}\s*[）)]\s*$/, '');
-          const target = normalize(stripYear(base)) || normalize(it.title);
-          // Localized searches (zh-CN) return translated display names
-          // ("怪奇物语"), so an English-titled item can never match the name
-          // field alone — original_name/original_title carry the source-language
-          // title and must be part of the comparison.
-          const candNames = (cand: any): string[] =>
-              [cand?.title, cand?.name, cand?.original_title, cand?.original_name]
-                  .filter((v: any) => typeof v === 'string' && v.trim())
-                  .map((v: string) => normalize(stripYear(v)))
-                  .filter(Boolean);
-          const titleClose = (cand: any) => {
-              if (!target) return false;
-              return candNames(cand).some(c =>
-                  c.includes(target) || target.includes(c) || similarity(target, c) >= 0.5);
+              const parsed = parseSeasonSuffix(titleVariant);
+              const base = parsed.base || titleVariant;
+              const season = parsed.season;
+              const candidates = await searchTMDB(base, 'tv', tmdbLanguageForItem(it));
+              if (!candidates || candidates.length === 0) return undefined;
+              // TMDB titles often carry a disambiguating year ("Ranma½ (2024)");
+              // strip it before comparing, it is not part of the work's name.
+              const stripYear = (s: string) => String(s || '').replace(/[（(]\s*\d{4}\s*[）)]\s*$/, '');
+              const target = normTitle(stripYear(base)) || normTitle(it.title);
+              if (!target) return undefined;
+              // Localized searches (zh-CN) return translated display names
+              // ("怪奇物语"), so an English-titled item can never match the name
+              // field alone — original_name/original_title carry the source-language
+              // title and must be part of the comparison.
+              const candNames = (cand: any): string[] =>
+                  [cand?.title, cand?.name, cand?.original_title, cand?.original_name]
+                      .filter((v: any) => typeof v === 'string' && v.trim())
+                      .map((v: string) => normTitle(stripYear(v)))
+                      .filter(Boolean);
+              const exactCandidates = candidates.filter((c: any) => typeof c?.id === 'number' && candNames(c).some(n =>
+                  n === target || itemTargets.includes(n) || similarity(n, target) >= 0.9));
+              if (exactCandidates.length === 0) return undefined;
+              const year = (it.releaseDate || '').slice(0, 4);
+              const itemYear = /^\d{4}$/.test(year) ? parseInt(year, 10) : null;
+              if (season != null) {
+                  // A season-suffixed item's year usually refers to the season
+                  // premiere, not the show's first air date ("Signal Season 2"
+                  // 2026 vs the 2016 show). Validate against the season page.
+                  for (const cand of exactCandidates) {
+                      const sd = await getTMDBSeasonDetails(cand.id, season, tmdbLanguageForItem(it));
+                      if (!sd) continue;
+                      const hasSeasonData = !!(sd.name || sd.air_date || sd.poster_path || typeof sd.episode_count === 'number');
+                      if (!hasSeasonData) continue;
+                      if (itemYear == null) return cand.id;
+                      const sy = parseInt(String(sd.air_date || '').slice(0, 4), 10);
+                      if (!isNaN(sy) && Math.abs(sy - itemYear) <= 1) return cand.id;
+                  }
+                  return undefined;
+              }
+              if (itemYear != null) {
+                  const byYear = exactCandidates.find((c: any) => {
+                      const cy = parseInt((c.release_date || c.first_air_date || '').slice(0, 4), 10);
+                      return !isNaN(cy) && Math.abs(cy - itemYear) <= 1;
+                  });
+                  if (byYear) return byYear.id;
+              }
+              // Exact-title fallback must not let a franchise's older entry win:
+              // "乱马1/2" matches the 1989 series and the 2024 remake alike, and
+              // the wrong show's counts would corrupt the record. When the item
+              // has a year, the candidate's first-air year has to be close to it
+              // (±2 tolerates a later season's date on the item); without a year
+              // the title match alone is accepted.
+              const yearOk = (cand: any) => {
+                  if (itemYear == null) return true;
+                  const cy = parseInt((cand.release_date || cand.first_air_date || '').slice(0, 4), 10);
+                  return !isNaN(cy) && Math.abs(cy - itemYear) <= 2;
+              };
+              const byTitle = exactCandidates.find((c: any) => yearOk(c));
+              return byTitle ? byTitle.id : undefined;
           };
-          const year = (it.releaseDate || '').slice(0, 4);
-          if (year && /^\d{4}$/.test(year)) {
-              const yNum = parseInt(year, 10);
-              const byYear = candidates.find((c: any) => {
-                  const cy = parseInt((c.release_date || c.first_air_date || '').slice(0, 4), 10);
-                  return !isNaN(cy) && Math.abs(cy - yNum) <= 1 && titleClose(c);
-              });
-              if (byYear && typeof byYear.id === 'number') return byYear.id;
+          for (const variant of attempts) {
+              const id = await attemptResolve(variant);
+              if (id != null) return id;
           }
-          const nTitle = normalize(it.title);
-          const nBase = normalize(base);
-          // Exact-title fallback must not let a franchise's older entry win:
-          // "乱马1/2" matches the 1989 series and the 2024 remake alike, and
-          // the wrong show's counts would corrupt the record. When the item
-          // has a year, the candidate's first-air year has to be close to it
-          // (±2 tolerates a later season's date on the item); without a year
-          // the title match alone is accepted.
-          const itemYear = year && /^\d{4}$/.test(year) ? parseInt(year, 10) : null;
-          const yearOk = (cand: any) => {
-              if (itemYear == null) return true;
-              const cy = parseInt((cand.release_date || cand.first_air_date || '').slice(0, 4), 10);
-              return !isNaN(cy) && Math.abs(cy - itemYear) <= 2;
-          };
-          const byTitle = candidates.find((c: any) => yearOk(c) && candNames(c).includes(nTitle))
-              || candidates.find((c: any) => yearOk(c) && candNames(c).includes(nBase));
-          return byTitle && typeof byTitle.id === 'number' ? byTitle.id : undefined;
-      };
-      for (const variant of attempts) {
-          const id = await attemptResolve(variant);
-          if (id != null) return id;
-      }
-      return undefined;
+          return undefined;
       };
 
       const authoritativeUpdates: UpdateCheckResult[] = [];
@@ -3952,29 +4523,40 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
       for (const it of batch) {
           if (it.type === MediaType.TV_SERIES) {
               try {
-                  // Direct hit when the id is known; otherwise resolve it first —
-                  // a first guess that came back wrong (no id, or a wrong episode
-                  // count from the AI) gets replaced by the authoritative TMDB
-                  // counts from this check onward.
-                  const tmdbId = (it.tmdbId && it.tmdbMediaType === 'tv') ? it.tmdbId : await resolveTmdbTvId(it);
-                  if (tmdbId) {
-                      // Authoritative details come back in the item's own
-                      // language (contentLang) — a saved English item must not
-                      // be re-localized by a Chinese-UI update check.
-                      const details = await getTMDBDetails(tmdbId, 'tv', tmdbLanguageForItem(it));
-                      if (details) {
-                          const result = buildTmdbUpdate(it.id, tmdbId, details);
-                          if (result) {
-                              // The confidence guard vets even the authoritative
-                              // path: regressed progress or a partial airing-season
-                              // count means the TMDB match is wrong, not the
-                              // stored data, and the update is dropped.
-                              const merged = buildUpdatePatch(it, result, true);
-                              if (merged) {
-                                  authoritativeUpdates.push(merged);
-                              }
-                              continue;
+                  // Direct hit when the id is known AND its TMDB name matches
+                  // this item; otherwise resolve it (re-resolving stale wrong
+                  // fuzzy matches from older builds).
+                  let tmdbId: number | undefined = undefined;
+                  let details: any = null;
+                  if (it.tmdbId && it.tmdbMediaType === 'tv') {
+                      const known = await getTMDBDetails(it.tmdbId, 'tv', tmdbLanguageForItem(it));
+                      if (known && tmdbNameMatchesItem(known, it)) {
+                          tmdbId = it.tmdbId;
+                          details = known;
+                      } else {
+                          tmdbId = await resolveTmdbTvId(it);
+                          if (tmdbId) {
+                              details = await getTMDBDetails(tmdbId, 'tv', tmdbLanguageForItem(it));
                           }
+                      }
+                  } else {
+                      tmdbId = await resolveTmdbTvId(it);
+                      if (tmdbId) {
+                          details = await getTMDBDetails(tmdbId, 'tv', tmdbLanguageForItem(it));
+                      }
+                  }
+                  if (tmdbId && details) {
+                      const result = buildTmdbUpdate(it.id, tmdbId, details);
+                      if (result) {
+                          // The confidence guard vets even the authoritative
+                          // path: regressed progress or a partial airing-season
+                          // count means the TMDB match is wrong, not the
+                          // stored data, and the update is dropped.
+                          const merged = buildUpdatePatch(it, result, true);
+                          if (merged) {
+                              authoritativeUpdates.push(merged);
+                          }
+                          continue;
                       }
                   }
               } catch {}
@@ -4127,7 +4709,7 @@ export const checkUpdates = async (items: MediaItem[]): Promise<UpdateCheckResul
       ];
 
       try {
-          const text = await callAI(messages, 0.1, { reasoningEffort: useAIStore.getState().updateReasoning });
+          const text = await callAI(messages, 0.1, { reasoningEffort: useAIStore.getState().updateReasoning, engineCircuitScope: 'update' });
           if (text) {
               let jsonStr = "";
               const jsonArrayMatch = text.match(/\[\s*\{[\s\S]*\}\s*\]/);
@@ -4251,9 +4833,11 @@ export const repairMediaItem = async (item: MediaItem): Promise<Partial<MediaIte
             let tmdbMediaType: 'movie' | 'tv' = mapType;
 
             if (!tmdbId) {
-                // Season-stripped search: TMDB entries are show-level, so a
-                // "第X季"/"Season N" suffix would only break matching here too.
-                const { base } = parseSeasonSuffix(item.title);
+                // TV: strip the season suffix (TMDB entries are show-level).
+                // Movie: keep sequel markers and strip edition noise instead.
+                const base = mapType === 'tv'
+                    ? parseSeasonSuffix(item.title).base
+                    : (normalizeSearchQuery(item.title, item.type).base || item.title);
                 const candidates = await searchTMDB(base, mapType, tmdbLanguageForItem(item));
                 const year = norm(item.releaseDate).slice(0, 4);
                 const best = (year && /^\d{4}$/.test(year))
@@ -5720,7 +6304,10 @@ export const getTrendingMedia = async (excludeItems: MediaItem[] = []): Promise<
       const tmdbType: 'movie' | 'tv' = it.type === MediaType.TV_SERIES ? 'tv' : 'movie';
       // Search the season-stripped base title — TMDB search does not handle
       // "第X季"/"Season N" suffixes, and later seasons live under the show entry.
-      const { base, season } = parseSeasonSuffix(it.title);
+      const parsedTitle = it.type === MediaType.TV_SERIES
+          ? parseSeasonSuffix(it.title)
+          : { base: normalizeSearchQuery(it.title, it.type).base || it.title, season: null };
+      const { base, season } = parsedTitle;
       const candidates = await searchTMDB(base, tmdbType);
       if (!candidates || candidates.length === 0) return;
 

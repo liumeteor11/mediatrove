@@ -84,6 +84,7 @@ const App: React.FC = () => {
                  ...(update.totalEpisodes ? { totalEpisodes: update.totalEpisodes } : {}),
                  ...(update.seasons ? { seasons: update.seasons } : {}),
                  ...(update.tmdbId ? { tmdbId: update.tmdbId, tmdbMediaType: update.tmdbMediaType } : {}),
+                          ...(update.posterUrl ? { posterUrl: update.posterUrl, posterFailedAt: undefined } : {}),
                  lastCheckedAt: now,
                  hasNewUpdate: true
                });

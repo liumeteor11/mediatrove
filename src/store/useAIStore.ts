@@ -302,7 +302,13 @@ export const useAIStore = create<AIConfigState>()(
         if (typeof config.baseUrl !== 'undefined') {
           updates.baseUrl = sanitizeBaseUrl(config.baseUrl || '');
         }
+        const searchProviderChanged = typeof config.searchProvider !== 'undefined' && config.searchProvider !== state.searchProvider;
         set((state) => ({ ...state, ...updates }));
+        if (searchProviderChanged) {
+          // A search-engine switch must not inherit the previous engine's
+          // cool-down (module-level circuit state in aiService).
+          void import('../services/aiService').then(m => m.resetEngineCircuit()).catch(() => {});
+        }
       },
       // Adopt a backend-provided AI config (e.g. pulled from a sync peer).
       // Key fields arrive as AES ciphertext under the same static key, so
@@ -341,7 +347,11 @@ export const useAIStore = create<AIConfigState>()(
         if (engine && engine !== 'duckduckgo' && !engineConfigured) {
           updates.searchProvider = 'duckduckgo';
         }
+        const prevSearchProvider = get().searchProvider;
         set((state) => ({ ...state, ...updates, apiKeyProvider: updates.apiKey ? (updates.provider ?? state.provider) : state.apiKeyProvider }));
+        if (updates.searchProvider && updates.searchProvider !== prevSearchProvider) {
+          void import('../services/aiService').then(m => m.resetEngineCircuit()).catch(() => {});
+        }
       },
       getDecryptedApiKey: () => decrypt(get().apiKey),
       getDecryptedVertexKey: () => decrypt(get().vertexSearchApiKey),

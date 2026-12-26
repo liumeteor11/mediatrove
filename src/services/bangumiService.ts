@@ -45,7 +45,7 @@ export const searchBangumi = async (query: string, type?: number): Promise<Bangu
              return data.list || [];
         }
 
-        let url = `${BANGUMI_BASE_URL}/search/subject/${encodeURIComponent(query)}?responseGroup=large`;
+        let url = `${BANGUMI_BASE_URL}/search/subject/${encodeURIComponent(query)}?responseGroup=large&max_results=30`;
         if (type) {
             url += `&type=${type}`;
         }

@@ -293,3 +293,30 @@ assert.ok(
     manualGrow?.episodeSource === undefined || manualGrow.episodeSource.kind === 'manual',
     'rejected source must not claim provenance over a manual value'
 );
+
+// ---- corrected TMDB match replaces the wrong match's poster ----
+const wrongMatch = makeItem({
+    tmdbId: 276634,
+    tmdbMediaType: 'tv',
+    totalEpisodes: 30,
+    latestUpdateInfo: '第1季 第30集',
+    episodeSource: { kind: 'tmdb', at: 1, total: 30 },
+    posterUrl: 'https://image.tmdb.org/t/p/w500/wrong-show.jpg'
+});
+const fixedMatch = buildUpdatePatch(
+    wrongMatch,
+    cand({
+        tmdbId: 64840,
+        tmdbMediaType: 'tv',
+        posterUrl: 'https://image.tmdb.org/t/p/w500/signal.jpg',
+        latestUpdateInfo: '第2季 第7集',
+        isOngoing: true,
+        totalEpisodes: 8,
+        seasons: [{ season: 1, total: 16, released: 16 }, { season: 2, total: 8, released: 7 }]
+    }),
+    true
+)!;
+assert.strictEqual(fixedMatch.tmdbId, 64840, 'corrected match wins');
+assert.strictEqual(fixedMatch.totalEpisodes, 8, 'wrong match total is replaced when tmdbId changes');
+assert.strictEqual(fixedMatch.posterUrl, 'https://image.tmdb.org/t/p/w500/signal.jpg', 'wrong match poster is replaced');
+assert.deepStrictEqual(fixedMatch.seasons, [{ season: 1, total: 16, released: 16 }, { season: 2, total: 8, released: 7 }], 'wrong match seasons are replaced');

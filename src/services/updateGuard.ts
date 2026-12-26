@@ -75,6 +75,7 @@ export interface UpdateCandidate {
     seasons?: SeasonInfo[];
     tmdbId?: number;
     tmdbMediaType?: 'movie' | 'tv';
+    posterUrl?: string; // New TMDB poster, applied only when the match itself changed
     verified?: boolean;
     sourceUrl?: string; // Page the counts were read from (persisted as provenance)
 }
@@ -91,6 +92,7 @@ export interface SafeUpdate {
     seasons?: SeasonInfo[];
     tmdbId?: number;
     tmdbMediaType?: 'movie' | 'tv';
+    posterUrl?: string;
     episodeSource?: EpisodeSource;
     updateConflict?: string;
 }
@@ -308,8 +310,13 @@ export const buildUpdatePatch = (
         if (seasons) patch.seasons = seasons;
     }
     if (update.tmdbId != null) {
+        const idChanged = item.tmdbId != null && item.tmdbId !== update.tmdbId;
         patch.tmdbId = update.tmdbId;
         patch.tmdbMediaType = update.tmdbMediaType ?? 'tv';
+        // A corrected match invalidates the old match's poster too.
+        if (idChanged && update.posterUrl && !item.customPosterUrl) {
+            patch.posterUrl = update.posterUrl;
+        }
     }
     return patch;
 };

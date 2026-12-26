@@ -1459,8 +1459,22 @@ async fn wiki_pageimages(title: String, lang_zh: bool, state: State<'_, AppState
     Ok(body2)
 }
 
+/// Bound a single reqwest await (headers or body) when a timeout is set.
+async fn with_request_timeout<T, F>(fut: F, timeout_ms: Option<u64>) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    match timeout_ms {
+        Some(ms) if ms > 0 => tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
+            .await
+            .map_err(|_| format!("AI request timed out after {} ms", ms))?
+            .map_err(|e| format!("Request failed: {}", e)),
+        _ => fut.await.map_err(|e| format!("Request failed: {}", e)),
+    }
+}
+
 #[command]
-async fn ai_chat(messages: Vec<Value>, temperature: Option<f32>, tools: Option<Value>, tool_choice: Option<Value>, extra_body: Option<Value>, config: AIChatConfig, state: State<'_, AppState>) -> Result<String, String> {
+async fn ai_chat(messages: Vec<Value>, temperature: Option<f32>, tools: Option<Value>, tool_choice: Option<Value>, extra_body: Option<Value>, timeout_ms: Option<u64>, config: AIChatConfig, state: State<'_, AppState>) -> Result<String, String> {
     let start = std::time::Instant::now();
     let api_key = config.api_key.ok_or("Missing API Key")?;
     let raw_base = config.base_url.unwrap_or("https://api.moonshot.cn/v1".to_string());
@@ -1535,13 +1549,11 @@ async fn ai_chat(messages: Vec<Value>, temperature: Option<f32>, tools: Option<V
     // Force IPv4 if possible to avoid IPv6 timeouts on some networks
     let max_retries = 3;
     for attempt in 0..max_retries {
-        let resp = client.post(&url)
+        let request = client.post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Request failed: {}", e))?;
+            .json(&body);
+        let resp = with_request_timeout(request.send(), timeout_ms).await?;
 
         println!("AI Request Sent (Headers Received), Duration: {:?}", start.elapsed());
 
@@ -1549,7 +1561,7 @@ async fn ai_chat(messages: Vec<Value>, temperature: Option<f32>, tools: Option<V
             // Capture status before consuming response
             let _status_ok = resp.status().as_u16();
             // Read bytes once; on failure, treat as transient and retry
-            match resp.bytes().await {
+            match with_request_timeout(resp.bytes(), timeout_ms).await {
                 Ok(body_bytes) => {
                     match serde_json::from_slice::<Value>(&body_bytes) {
                         Ok(json_resp) => {
@@ -1578,7 +1590,7 @@ async fn ai_chat(messages: Vec<Value>, temperature: Option<f32>, tools: Option<V
             }
         } else {
             let status = resp.status().as_u16();
-            let err_body = match resp.bytes().await {
+            let err_body = match with_request_timeout(resp.bytes(), timeout_ms).await {
                 Ok(b) => String::from_utf8_lossy(&b).to_string(),
                 Err(_) => String::new(),
             };
@@ -2110,7 +2122,7 @@ fn export_collection(
 
 #[command]
 async fn bangumi_search(query: String, subject_type: Option<u32>, token: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
-    let mut url = format!("https://api.bgm.tv/search/subject/{}?responseGroup=large", urlencoding::encode(&query));
+    let mut url = format!("https://api.bgm.tv/search/subject/{}?responseGroup=large&max_results=30", urlencoding::encode(&query));
     if let Some(t) = subject_type {
         url.push_str(&format!("&type={}", t));
     }
